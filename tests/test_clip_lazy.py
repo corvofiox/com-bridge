@@ -178,3 +178,40 @@ def test_window_shows_only_on_real_paste(tmp_path, monkeypatch):
         inbox.stop()
         _clear_pending()
         monkeypatch.undo()
+
+
+def test_new_manifest_cancels_and_cleans_previous_pull(tmp_path, monkeypatch):
+    """0.5.21: 第一批还在后台拉时来了新清单(用户在 A 机又复制了一次) →
+    旧批被取消, 拉取线程退出后把旧批目录删干净(不留孤儿)。"""
+    import threading
+    b1 = tmp_path / "batch1"
+    b1.mkdir()
+    f1 = b1 / "a.bin"
+    f1.write_bytes(b"x" * 100)
+    paths1 = [str(f1)]
+    ct.register_lazy_batch(str(b1), paths1, "fid1", "127.0.0.1",
+                           [{"name": "a.bin", "size": 100}])
+    started = threading.Event()
+
+    def slow_pull(host, port, fid, manifest, batch_dir, cancel=None):
+        started.set()
+        while not (cancel is not None and cancel.is_set()):
+            time.sleep(0.01)
+        return False, "已取消"
+
+    monkeypatch.setattr(ct, "pull_files", slow_pull)
+    ct._start_pull_async(str(b1))
+    assert started.wait(2.0)
+    # 新清单到来 → 旧内容被 cleared
+    ct._on_files_cleared(paths1)
+    with ct._PENDING_LOCK:
+        st = ct._PENDING.get(str(b1))
+    assert st is not None and st.get("cancel") is True, "在拉的批次该被标 cancel, 不是直接删"
+    for _ in range(300):
+        if not os.path.exists(b1):
+            break
+        time.sleep(0.02)
+    assert not os.path.exists(b1), "取消后旧批次没被清掉(孤儿)"
+    with ct._PENDING_LOCK:
+        assert str(b1) not in ct._PENDING
+    _clear_pending()

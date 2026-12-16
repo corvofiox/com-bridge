@@ -382,6 +382,16 @@ python -m com_bridge.loopback_test --seconds 12 --tone-hz 440
     * 回归锁: `tests/test_clip_lazy.py::test_is_paste_gesture_window`,
       `test_window_shows_only_on_real_paste`。
 
+64. **0.5.21: 拉取中来新清单 → 取消旧拉取并删干净(2026-12-17)**。
+    * 用户问: A 复制 → B 右键(后台在拉) → A 再复制 → B 粘贴, 第一批会被清么?
+    * 旧行为(0.5.20) 清不干净: 新清单 apply → EmptyClipboard → WM_DESTROYCLIPBOARD →
+      `_on_files_cleared(旧路径)` → `_delete_batch` 直接 rmtree —— 旧批拉取线程还在写,
+      Windows 删不掉正在写的文件 → 残留 + 已从 _PENDING 移除 → 孤儿。
+    * 修: `_delete_batch(force=False)` 遇到 pulling → 置 `cancel` + `cancel_ev.set()`;
+      `pull_files(cancel=)` 每帧前检查; `_pull_worker` 被 cancel → `_delete_batch(force=True)`;
+      进度加 `token`, 旧拉取的 update/end 被丢弃。
+    * 回归锁: `tests/test_clip_lazy.py::test_new_manifest_cancels_and_cleans_previous_pull`。
+
 
 ### 开机自启(静默, 不需要管理员)
 

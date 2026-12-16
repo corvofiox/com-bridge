@@ -298,15 +298,28 @@ def _is_file_busy(path: str) -> bool:
     return ctypes.get_last_error() == _ERROR_SHARING_VIOLATION
 
 
-def _delete_batch(batch_dir: str) -> None:
+def _delete_batch(batch_dir: str, force: bool = False) -> None:
+    """删批次目录并从跟踪表移除。
+
+    ★ 0.5.21: 如果这一批**还在后台拉取**(pulling), 不能直接 rmtree ——
+      Windows 上正在写的文件删不掉, 会留孤儿(还提前把跟踪表删了, 再没人管它)。
+      改为置 cancel 标志, 让拉取线程自己退出后再删(见 _pull_worker)。
+    """
     with _PENDING_LOCK:
+        st = _PENDING.get(batch_dir)
+        if st is not None and st.get("pulling") and not force:
+            st["cancel"] = True
+            ev = st.get("cancel_ev")
+            if ev is not None:
+                ev.set()          # 通知拉取线程退出(它退出后会 force 删)
+            return
         _PENDING.pop(batch_dir, None)
     try:
         shutil.rmtree(batch_dir, ignore_errors=True)
     except OSError:
         return
     try:
-        print(f"[clip] 落位完成, 已清理暂存 {batch_dir}", flush=True)
+        print(f"[clip] 已清理暂存 {batch_dir}", flush=True)
     except Exception:  # noqa: BLE001
         pass
 
@@ -474,7 +487,8 @@ def register_lazy_batch(batch_dir: str, paths: list, fid: str,
 _PROGRESS_LOCK = threading.Lock()
 _PROGRESS: dict = {"active": False, "name": "", "done": 0, "total": 0,
                    "speed": 0.0, "state": "", "error": "", "ts": 0.0,
-                   "show": False}
+                   "show": False, "token": 0}
+_prog_seq = 0
 
 
 def transfer_progress() -> dict:
@@ -483,23 +497,33 @@ def transfer_progress() -> dict:
         return dict(_PROGRESS)
 
 
-def _prog_start(name: str, total: int) -> None:
+def _prog_start(name: str, total: int) -> int:
+    """开一次新的进度(返回 token)。旧拉取线程的 update/end 凭 token 丢弃 ——
+    0.5.21: 两个拉取可能前后脚(旧批被取消、新批开始), 不能互相覆盖进度。"""
+    global _prog_seq
+    _prog_seq += 1
+    tok = _prog_seq
     with _PROGRESS_LOCK:
         _PROGRESS.update(active=True, name=name, done=0, total=int(total),
                          speed=0.0, state="pulling", error="",
-                         ts=time.time())
+                         ts=time.time(), token=tok)
+    return tok
 
 
-def _prog_update(done: int, t0: float) -> None:
+def _prog_update(done: int, t0: float, token: int | None = None) -> None:
     with _PROGRESS_LOCK:
+        if token is not None and _PROGRESS.get("token") != token:
+            return
         dt = max(1e-6, time.monotonic() - t0)
         _PROGRESS["done"] = int(done)
         _PROGRESS["speed"] = done / dt / 1048576.0
         _PROGRESS["ts"] = time.time()
 
 
-def _prog_end(ok: bool, err: str = "") -> None:
+def _prog_end(ok: bool, err: str = "", token: int | None = None) -> None:
     with _PROGRESS_LOCK:
+        if token is not None and _PROGRESS.get("token") != token:
+            return
         _PROGRESS["active"] = False
         _PROGRESS["state"] = "done" if ok else "error"
         _PROGRESS["error"] = err
@@ -534,6 +558,8 @@ def _start_pull_async(batch_dir: str) -> None:
         if st is None or st.get("pulling") or st.get("fetched"):
             return
         st["pulling"] = True
+        st.setdefault("cancel_ev", threading.Event()).clear()
+        st["cancel"] = False
     threading.Thread(target=_pull_worker, args=(batch_dir,),
                      daemon=True, name="ClipPull").start()
 
@@ -546,10 +572,15 @@ def _pull_worker(batch_dir: str) -> None:
         ok, msg = _pull_batch(batch_dir, st)
     with _PENDING_LOCK:
         cur = _PENDING.get(batch_dir)
+        cancelled = bool(cur is not None and cur.get("cancel"))
         if cur is not None:
             cur["pulling"] = False
-            if ok:
+            if ok and not cancelled:
                 cur["fetched"] = True
+    if cancelled:
+        # 旧批被新清单顶掉了 → 现在文件句柄已关, 可以删干净
+        _delete_batch(batch_dir, force=True)
+        return
     if not ok:
         try:
             print(f"[clip] !! 拉取失败: {msg}", flush=True)
@@ -563,12 +594,16 @@ def _pull_batch(batch_dir: str, st: dict):
     manifest = st.get("manifest") or []
     if not peer:
         return False, "不知道对端地址"
-    return pull_files(peer, CLIPBOARD_PORT, fid, manifest, batch_dir)
+    return pull_files(peer, CLIPBOARD_PORT, fid, manifest, batch_dir,
+                      cancel=st.get("cancel_ev"))
 
 
 def pull_files(host: str, port: int, fid: str, manifest: list,
-               batch_dir: str) -> tuple:
-    """粘贴时向发送端拉取这批文件(发送端见 ClipInbox._serve_pull)。"""
+               batch_dir: str, cancel=None) -> tuple:
+    """粘贴时向发送端拉取这批文件(发送端见 ClipInbox._serve_pull)。
+
+    cancel: threading.Event —— 置位则尽快中止(旧批被新清单顶掉时用)。
+    """
     try:
         sock = socket.create_connection((host, port),
                                         timeout=CONNECT_TIMEOUT_S)
@@ -579,7 +614,7 @@ def pull_files(host: str, port: int, fid: str, manifest: list,
         _pname = str(manifest[0].get("name") or "文件")
     else:
         _pname = f"{len(manifest)} 个文件"
-    _prog_start(_pname, total)
+    tok = _prog_start(_pname, total)
     try:
         print(f"[clip] 粘贴 → 向 {host} 拉取 {len(manifest)} 个文件"
               f"({total / 1048576:.1f} MB)…", flush=True)
@@ -596,6 +631,9 @@ def pull_files(host: str, port: int, fid: str, manifest: list,
         send_frame(sock, K_PULL, str(fid).encode("utf-8"))
         os.makedirs(batch_dir, exist_ok=True)
         while True:
+            if cancel is not None and cancel.is_set():
+                err = "已取消(被新清单顶掉)"
+                break
             fr = read_frame(sock)
             if fr is None:
                 err = "对端断开"
@@ -622,7 +660,7 @@ def pull_files(host: str, port: int, fid: str, manifest: list,
                 cur_fh.write(payload)
                 cur_left -= len(payload)
                 got += len(payload)
-                _prog_update(got, t0)
+                _prog_update(got, t0, tok)
             elif kind == K_FILE_END:
                 if cur_fh is not None:
                     cur_fh.close()
@@ -652,7 +690,7 @@ def pull_files(host: str, port: int, fid: str, manifest: list,
         except OSError:
             pass
         dt = max(1e-6, time.monotonic() - t0)
-        _prog_end(ok, "" if ok else err)
+        _prog_end(ok, "" if ok else err, tok)
         if ok:
             try:
                 print(f"[clip] 拉取完成 {got / 1048576:.1f} MB 用时 {dt:.1f}s",
@@ -661,7 +699,7 @@ def pull_files(host: str, port: int, fid: str, manifest: list,
                 pass
         return ok, ("ok" if ok else err)
     except OSError as exc:
-        _prog_end(False, str(exc))
+        _prog_end(False, str(exc), tok)
         return False, f"拉取中断: {exc}"
     finally:
         try:
