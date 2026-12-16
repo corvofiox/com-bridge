@@ -243,6 +243,11 @@ class Server:
         # 穿越期间的**钉住点**(交接那一刻定下, 之后每个事件都钉回同一点)。
         # 见 _edge_pin_point / _pin_cursor_to_edge 的说明。
         self._pin_point: tuple[int, int] | None = None
+        # 回程定位基准(0.5.7): EV_MOUSE_RETURN 的绝对定位点 + 时刻。
+        # 紧跟在定位后面的 MOVE_REL 用它推算目标, 不再 get_cursor_pos()
+        # 读回(读回可能是注入生效前的旧位置 -> 把光标拽回穿越入口)。
+        self._ret_place: tuple[int, int] | None = None
+        self._ret_place_ts: float = 0.0
         # 钩子健康自检的上次光标位置(穿越态下位移非零 = 钩子被摘)。
         self._last_probe: tuple[int, int] = (0, 0)
         # 钩子重装次数(自愈; 超过 HOOK_REINSTALL_LIMIT 才退化为钉住)
@@ -2227,14 +2232,12 @@ class Server:
                 f = ev.a / 65535.0
                 px, py = fraction_to_pixel(f, self.side)
                 inj.move_absolute(px, py)
+                self._ret_place = (px, py)
+                self._ret_place_ts = time.monotonic()
                 print(f"[server] 回程定位 -> ({px},{py}) "
                       f"[边={self.side}, f={f:.3f}]", flush=True)
             elif ev.type == EV_MOUSE_MOVE_REL:
-                inj.move_relative(ev.a, ev.b)
-                # 回程落点诊断(0.5.6): 绝对定位后紧跟的相对位移会把光标再挪
-                # (ev.a/ev.b 可能是合并批, 可达几十~上百像素) -> 打出来便于对账
-                print(f"[server] 回程位移 dx={ev.a} dy={ev.b} "
-                      f"光标={get_cursor_pos()}", flush=True)
+                self._apply_return_move(ev.a, ev.b)
             elif ev.type == EV_MOUSE_BUTTON:
                 inj.button(ev.code, bool(ev.flags & MB_DOWN))
             elif ev.type == EV_MOUSE_WHEEL:
@@ -2245,6 +2248,36 @@ class Server:
             self.stats["events_injected"] += 1
         except OSError:
             pass
+
+    def _apply_return_move(self, dx: int, dy: int) -> None:
+        """回程绝对定位后紧跟的那条相对位移(0.5.7)。
+
+        ★ 根因(0.5.6 日志实证, 2026-12-16): 回程定位的 move_absolute 注入
+          与紧随其后的 move_relative 之间, `get_cursor_pos()` 有时读到的
+          还是**注入生效前**的旧光标(穿越入口那一点, 如 (1919, 539)) ——
+          因为 SendInput 只是把事件排进系统输入队列, 光标坐标的更新异步。
+          于是 move_relative 用「旧位置 + delta」再绝对注入一次, 把光标
+          从正确落点 (1907, 974) 硬拽回入口高度。0.5.6 那晚 18 次回程里
+          10 次如此, 用户看到的正是「从下方回程, 指针出现在主机中间」。
+          修法: 定位后记下基准点, 紧随(< 0.25s)的相对位移在基准上累加,
+          绝不读回; 超时/没有基准才退回原 move_relative。
+        """
+        now = time.monotonic()
+        base = self._ret_place
+        if base is not None and (now - self._ret_place_ts) < 0.25:
+            v = virtual_desktop()
+            nx = max(v.left, min(v.right - 1, base[0] + int(dx)))
+            ny = max(v.top, min(v.bottom - 1, base[1] + int(dy)))
+            InputInjector.move_absolute(nx, ny)
+            self._ret_place = (nx, ny)
+            self._ret_place_ts = now
+            print(f"[server] 回程位移 dx={dx} dy={dy} "
+                  f"基准定位 -> ({nx},{ny})", flush=True)
+        else:
+            self._ret_place = None
+            InputInjector.move_relative(dx, dy)
+            print(f"[server] 回程位移 dx={dx} dy={dy} 光标={get_cursor_pos()}",
+                  flush=True)
 
     # -- 停止 ----------------------------------------------------------
 

@@ -20,6 +20,7 @@ def test_agent_return_place_logs_sampled_xy():
 
 
 def test_server_logs_post_return_move():
-    src = inspect.getsource(server_mod.Server._on_return_event)
+    # 0.5.7 起 EV_MOUSE_MOVE_REL 分支委托给 _apply_return_move(基准累加)
+    src = inspect.getsource(server_mod.Server._apply_return_move)
     assert "回程位移" in src
-    assert "dx={ev.a} dy={ev.b}" in src
+    assert "dx={dx} dy={dy}" in src
