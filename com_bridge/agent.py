@@ -31,6 +31,7 @@ from .transport import (
     local_ips,
 )
 from .cursor import CursorHider
+from .uipi import UipiWatch
 from .protocol import (
     CONTROL_PORT,
     EV_HEARTBEAT,
@@ -298,6 +299,13 @@ class Agent:
         self._wait_attempts: int = 0
         self._last_wait_log: float = 0.0
         self.stats = {"frames_sent": 0, "bytes_sent": 0, "events_injected": 0}
+        # ★★ UIPI 检测(2026-12-16 用户报障: "副机前台是任务管理器 /
+        #   ThrottleStop 这类提权窗口时, 鼠标就会失灵")。
+        #   见 uipi.py: 普通权限进程的 SendInput 注入会被系统**静默丢弃**,
+        #   只能检测并提示, 注入照发(被丢是系统的事)。
+        self._uipi = UipiWatch()
+        self._uipi_logged_exe = ""
+        self._uipi_exe_name = ""          # 最近被拦截时的前台进程名(GUI 显示用)
 
     # -- 发现 ----------------------------------------------------------
 
@@ -431,6 +439,13 @@ class Agent:
     def start(self) -> None:
         # 同 server: 20ms 发送间隔不能被 15.6ms 系统节拍量化
         enable_high_res_timer()
+        # ★ UIPI 提示(未提权时说一次): 前台是提权窗口(任务管理器 /
+        #   ThrottleStop 等)时, 普通权限进程的注入会被系统静默丢弃。
+        #   见 uipi.py。提权运行或开启「管理员自启」即可解决。
+        if not self._uipi.self_elevated:
+            print("[agent] 本进程为普通权限(未提权): 前台若是任务管理器/"
+                  "ThrottleStop 等提权窗口, 注入会被系统 UIPI 拦截(鼠标失灵)。"
+                  "以管理员身份运行或开启「管理员自启」可解决", flush=True)
         # ★★ 冷启动: 主电脑可能还没起来 —— 这里**等待**而不是报错。
         #   两台机器都开机自启时, 副机几乎总是先到; 旧实现第一次连不上就
         #   raise, 用户看到"启动失败"必须手点一次(用户 2026-10-21 实测报告)。
@@ -1040,6 +1055,33 @@ class Agent:
                 except Exception:  # noqa: BLE001
                     pass
 
+    def _note_uipi(self) -> None:
+        """节流检测"前台是提权窗口 -> 注入正被 UIPI 拦截"并计数/提示。
+
+        ★ 2026-12-16 用户报障: "当鼠标属于副机时, 打开副机的任务管理器后,
+          鼠标就会失灵。不只任务管理器, 有一些如 ThrottleStop 这种程序
+          处于前台时鼠标也会失灵"。
+          根因见 uipi.py: UIPI 规定普通权限进程的 SendInput 注入到不了
+          提权窗口(任务管理器/ThrottleStop 等), 系统**静默丢弃**。
+          **不改变注入行为** —— 注入照发(被丢是系统的事), 我们只计数、
+          写日志让"失灵"有明确的原因可查。
+        """
+        blocked, exe = self._uipi.poll()
+        self.stats["uipi_blocked_now"] = 1 if blocked else 0
+        if blocked:
+            self.stats["uipi_blocked"] = self.stats.get("uipi_blocked", 0) + 1
+            self._uipi_exe_name = exe
+            if exe != self._uipi_logged_exe:
+                self._uipi_logged_exe = exe
+                print(f"[agent] !! 前台是提权窗口({exe or '?'}) —— 本进程未提权, "
+                      f"注入会被系统 UIPI 静默拦截(鼠标/键盘无响应)。"
+                      f"解决: 以管理员身份运行 Com Bridge, 或在界面里开启"
+                      f"「管理员自启」", flush=True)
+        elif self._uipi_logged_exe:
+            self._uipi_logged_exe = ""
+            self._uipi_exe_name = ""
+            print("[agent] 前台不再是提权窗口 -> 注入恢复", flush=True)
+
     def _on_input_event(self, ev) -> None:
         """把主电脑转发来的输入事件注入本机。
 
@@ -1051,6 +1093,10 @@ class Agent:
         越界判定只关心靠近主电脑的那一侧。
         """
         inj = InputInjector
+        # ★★ UIPI 检测(节流, 0.25s 一次): 前台是提权窗口(任务管理器/
+        #   ThrottleStop 等)时, 普通权限进程的注入被系统**静默丢弃**
+        #   -> 用户看到"鼠标失灵"。只计数/打日志, 不改变注入行为。见 uipi.py。
+        self._note_uipi()
         try:
             # ★ 交接定位: 主电脑在越界那一刻告知"把光标放到这里"。
             #   必须**绝对定位**, 否则副机光标从上次位置开始累积,

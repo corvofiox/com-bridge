@@ -463,6 +463,16 @@ class ComBridgeGui:
                                  command=self._on_autostart_switch)
         self._elev_sw.pack(side="right")
 
+        # 管理员自启行常驻(2026-12-16): 以最高权限开机启动。
+        # 副机以普通权限运行时, 前台是任务管理器/ThrottleStop 这类提权窗口,
+        # 注入会被系统 UIPI 静默丢弃 -> 鼠标"失灵"。同权限运行才能控制它们。
+        self._admin_var = tk.StringVar(value="检测中…")
+        h5 = self._setting_row(body, "shield", 3, "管理员自启",
+                               self._admin_var, top_border=True)
+        self._admin_sw = T.toggle(h5, on=False, bg=T.CARD,
+                                  command=self._on_admin_autostart_switch)
+        self._admin_sw.pack(side="right")
+
         # ── 底部提示 ───────────────────────────────────────────────
         # ★ 用户要求"底边的大空白去掉": 最后一行的提示紧贴内容, 不再把
         #   窗口撑到固定高度。窗口高度由内容决定(见下方 geometry)。
@@ -1251,6 +1261,8 @@ class ComBridgeGui:
                         sw.set_on(enabled)
                 except tk.TclError:
                     pass
+                # 「管理员自启」行也顺带刷新(两者互斥: 开一个会关另一个)
+                self._refresh_admin_autostart_state()
 
             self._post_ui(apply)
 
@@ -1283,7 +1295,22 @@ class ComBridgeGui:
             if cur == want_on:
                 ok, msg = True, ("已是目标状态" if want_on else "已是关闭状态")
             elif want_on:
-                ok, msg = autostart.enable()
+                # ★ 2026-12-16: 「管理员自启」已开启时拒绝再开普通自启 ——
+                #   管理员自启本身就会在登录时自动启动(且权限更高);
+                #   两个都开的话登录时两个实例抢单实例互斥量, 谁抢到看运气,
+                #   普通权限那个先到就等于管理员自启白开。
+                admin_on = False
+                try:
+                    from . import elevated
+                    admin_on = bool(elevated.task_exists())
+                except Exception:  # noqa: BLE001
+                    admin_on = False
+                if admin_on:
+                    ok, msg = False, (
+                        "已启用「管理员自启」（它已包含开机自启），无需再开"
+                        "普通自启；要改回普通自启请先关闭「管理员自启」")
+                else:
+                    ok, msg = autostart.enable()
             else:
                 ok, msg = autostart.disable()
 
@@ -1315,6 +1342,104 @@ class ComBridgeGui:
         sw = getattr(self, "_elev_sw", None)
         want = not (sw.is_on() if hasattr(sw, "is_on") else False)
         self._on_autostart_switch(want)
+
+    # -- 管理员自启(最高权限; 可控制任务管理器等提权窗口) ------------------
+
+    def _refresh_admin_autostart_state(self) -> None:
+        """刷新「管理员自启」行(登录计划任务 ComBridgeElevatedAutostart)。
+
+        ★ 2026-12-16 新增: 副机以普通权限运行时, 前台是任务管理器 /
+          ThrottleStop 这类**提权**窗口, 注入会被 UIPI 静默丢弃 —— 鼠标
+          就"失灵"。唯一解法是同权限: 本程序也以管理员身份运行。这一行
+          用既有的「登录计划任务 + RunLevel Highest」(elevated.py; 登录时
+          静默启动、之后不再有 UAC)。
+        ★ 查询 schtasks 要起子进程(~0.2s), 必须放后台线程(与开机自启同规)。
+        """
+        import threading as _th
+
+        def worker() -> None:
+            enabled = False
+            try:
+                from . import elevated
+                enabled = bool(elevated.task_exists())
+            except Exception:       # noqa: BLE001
+                pass
+
+            def apply() -> None:
+                try:
+                    self._admin_var.set(
+                        "已启用 —— 登录后以管理员权限静默启动" if enabled
+                        else "未启用 · 以最高权限开机启动（可控制提权窗口）")
+                    sw = getattr(self, "_admin_sw", None)
+                    if sw is not None and hasattr(sw, "set_on"):
+                        sw.set_on(enabled)
+                except tk.TclError:
+                    pass
+
+            self._post_ui(apply)
+
+        _th.Thread(target=worker, daemon=True,
+                   name="AdminAutostartQuery").start()
+
+    def _on_admin_autostart_switch(self, want_on: bool) -> None:
+        """「管理员自启」开关: 注册/移除最高权限的登录计划任务。
+
+        注册需要管理员权限 -> 走 elevated.request_elevated(ShellExecuteW
+        runas + 提权子进程), 因此会弹**一次** UAC —— 只在用户主动点这个
+        开关时才弹; 普通「开机自启」那条静默路径不受影响。
+        """
+        if getattr(self, "_admin_toggling", False):
+            return
+        self._admin_toggling = True
+        try:
+            self._admin_var.set("处理中…")
+        except tk.TclError:
+            pass
+
+        def worker() -> None:
+            from . import elevated
+            try:
+                if want_on:
+                    ok, msg = elevated.request_elevated("install")
+                    if ok:
+                        # 管理员自启已包含开机自启: 关掉 HKCU Run 的普通
+                        # 自启 —— 否则登录时两个实例抢单实例互斥量, 谁先
+                        # 抢到看运气(普通权限那个先到 = 管理员自启白开)。
+                        try:
+                            from . import autostart
+                            if autostart.is_enabled():
+                                autostart.disable()
+                        except Exception:       # noqa: BLE001
+                            pass
+                else:
+                    ok, msg = elevated.request_elevated("uninstall")
+                if ok and want_on:
+                    msg += ("（下次登录生效；当前窗口仍是普通权限 —— "
+                            "想立刻生效请退出后以管理员身份运行一次）")
+            except Exception as exc:        # noqa: BLE001
+                ok, msg = False, f"失败: {exc}"
+            finally:
+                self._admin_toggling = False
+
+            def done() -> None:
+                line = f"[管理员自启] {msg}"
+                self._log_q.put(line)
+                try:
+                    from . import gui_log
+                    gui_log.write_line(line)
+                except Exception:        # noqa: BLE001
+                    pass
+                # 注册发生在提权子进程里, 父进程的 task_exists 缓存不会
+                # 自己更新 —— 必须在这里作废(见 elevated.task_exists 的说明)。
+                elevated.invalidate_task_cache()
+                self._refresh_elev_state()
+                self._refresh_admin_autostart_state()
+
+            self._post_ui(done)
+
+        import threading as _th
+        _th.Thread(target=worker, daemon=True,
+                   name="AdminAutostartSwitch").start()
 
     # -- 状态轮询 ------------------------------------------------------
 
@@ -1561,6 +1686,17 @@ class ComBridgeGui:
                 out["clock"] = (
                     f"渲染比例 {rr:.6f} / 到达率 "
                     f"{role.stats.get('arrival_rate', 0):.0f} Hz", 1)
+            # ★ 注入权限 / UIPI 行(主电脑侧受 UIPI 影响的是低级钩子: 前台是
+            #   提权窗口时系统可能不把输入交给普通权限进程的钩子)。
+            try:
+                from .elevated import is_elevated
+                _elev = bool(is_elevated())
+            except Exception:  # noqa: BLE001
+                _elev = False
+            out["uipi"] = (
+                ("管理员权限 — 前台提权窗口不受 UIPI 限制", 1) if _elev else
+                ("普通权限(未提权) — 前台是提权窗口时钩子可能被系统拦截；"
+                 "可开启「管理员自启」", 2))
             out["clipboard"] = self._clip_status(role)
         else:
             clock = (role._control.clock
@@ -1583,6 +1719,22 @@ class ComBridgeGui:
                     + (f" (来自 {d['last_from']})" if d["last_from"] else "")
                     + (f", 心跳 {d['heartbeats']}" if d["heartbeats"] else ""),
                     1 if d["packets"] else 2)
+            # ★ 注入权限 / UIPI(2026-12-16 用户报障: "副机前台是任务管理器/
+            #   ThrottleStop 这类提权窗口时, 鼠标就会失灵")。
+            #   UIPI 规定普通权限进程的 SendInput 注入到不了提权窗口, 系统
+            #   静默丢弃 —— 把状态显式摆出来, 不让它成为无头悬案。
+            uipi = getattr(role, "_uipi", None)
+            if role.stats.get("uipi_blocked_now"):
+                out["uipi"] = (
+                    f"!! 前台是提权窗口({getattr(role, '_uipi_exe_name', '') or '?'}) — "
+                    f"注入被 UIPI 拦截(鼠标失灵)；请以管理员身份运行 Com Bridge"
+                    f"或开启「管理员自启」", 3)
+            elif uipi is not None and not uipi.self_elevated:
+                out["uipi"] = (
+                    "普通权限(未提权) — 前台是提权窗口(任务管理器等)时会被系统拦截；"
+                    "可开启「管理员自启」", 2)
+            elif uipi is not None:
+                out["uipi"] = ("管理员权限 — 可注入提权窗口", 1)
             if clock:
                 jumps = int(getattr(clock, "offset_jumps", 0))
                 maxjump = float(
