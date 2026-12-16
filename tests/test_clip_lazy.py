@@ -74,13 +74,47 @@ def test_paste_pulls_files_from_sender(tmp_path, monkeypatch):
         assert ok, msg
         paths = cb.unpack_paths(got[-1][cb.FMT_FILES])
         assert not os.path.exists(paths[0])
-        # 模拟用户粘贴: prepare hook 去对端拉文件
+        # ★ 0.5.17: prepare 不再同步阻塞 —— 第一次返回 False(起后台线程去拉),
+        #   拉完后再调才返回 True(此时才把 HDROP 交给 Explorer)。
+        assert ct._on_files_prepare(paths) is False
+        for _ in range(300):
+            if ct._on_files_prepare(paths) is True:
+                break
+            time.sleep(0.02)
         assert ct._on_files_prepare(paths) is True
         assert os.path.exists(paths[0])
         assert open(paths[0], "rb").read() == b"A" * 4096
+        prog = ct.transfer_progress()
+        assert prog["state"] == "done" and prog["total"] == 4096
     finally:
         inbox.stop()
         _clear_pending()
+
+
+def test_prepare_never_blocks(tmp_path, monkeypatch):
+    """0.5.17 回归: prepare 必须立刻返回(否则 Explorer 的 UI 线程被卡 →
+    整个桌面锁死, 用户实测)。"""
+    b = tmp_path / "batch3"
+    paths = [str(b / "x.bin")]
+    ct.register_lazy_batch(str(b), paths, "f", "127.0.0.1",
+                           [{"name": "x.bin", "size": 4}])
+
+    def slow_pull(*a, **k):
+        time.sleep(1.0)
+        return False, "nope"
+
+    monkeypatch.setattr(ct, "pull_files", slow_pull)
+    t0 = time.time()
+    r = ct._on_files_prepare(paths)
+    dt = time.time() - t0
+    assert r is False and dt < 0.3, f"prepare 阻塞了 {dt:.2f}s"
+    for _ in range(200):
+        with ct._PENDING_LOCK:
+            st = ct._PENDING.get(str(b)) or {}
+        if not st.get("pulling"):
+            break
+        time.sleep(0.02)
+    _clear_pending()
 
 
 def test_prepare_returns_false_when_pull_fails(tmp_path, monkeypatch):

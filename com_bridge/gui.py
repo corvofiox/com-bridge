@@ -492,6 +492,8 @@ class ComBridgeGui:
             self._status_win = None
         if not hasattr(self, "_log_win"):
             self._log_win = None
+        if not hasattr(self, "_xfer_win"):
+            self._xfer_win = None
 
         # 建配置区 -> 恢复状态 -> 定尺寸
         self._rebuild_config_for(self._role_var.get())
@@ -662,6 +664,13 @@ class ComBridgeGui:
         from . import ui_theme as T
         T.set_mode(self._resolve_mode())
         was_visible: dict[str, bool] = {}
+        xw = getattr(self, "_xfer_win", None)
+        if xw is not None:
+            try:
+                xw.destroy()
+            except Exception:  # noqa: BLE001
+                pass
+            self._xfer_win = None
         for name in ("_status_win", "_log_win"):
             w = getattr(self, name, None)
             try:
@@ -1530,7 +1539,49 @@ class ComBridgeGui:
                 pass
             self._sync_tray(True)
 
+        # ★ 0.5.17: 传输进度浮窗(只在鼠标所在机显示)
+        try:
+            self._tick_transfer(role)
+        except Exception:  # noqa: BLE001
+            pass
+
         self.root.after(500, self._poll)
+
+    # -- 传输进度浮窗 ------------------------------------------------------
+
+    @staticmethod
+    def _cursor_on_me(role) -> bool:
+        """光标是否在本机 —— 浮窗"跟随鼠标所在机出现"。
+
+        server: 穿越态(edge.is_outside)= 光标在副机; agent: _host_has_control
+        为 True 时主电脑持有控制权。
+        """
+        try:
+            edge = getattr(role, "_edge", None)
+            if edge is not None:
+                return not bool(edge.is_outside)
+            if hasattr(role, "_host_has_control"):
+                return not bool(role._host_has_control)
+        except Exception:  # noqa: BLE001
+            pass
+        return True
+
+    def _tick_transfer(self, role) -> None:
+        from . import clip_transfer as ct
+        info = ct.transfer_progress()
+        active = bool(info.get("active"))
+        state = str(info.get("state") or "")
+        fresh = (time.time() - float(info.get("ts") or 0.0)) < 2.5
+        show = ((active or (state in ("done", "error") and fresh))
+                and role is not None and self._cursor_on_me(role))
+        if not show:
+            if self._xfer_win is not None:
+                self._xfer_win.hide()
+            return
+        if self._xfer_win is None:
+            from .gui_windows import TransferWindow
+            self._xfer_win = TransferWindow(self.root, self)
+        self._xfer_win.update(info)
 
     def _mark_pending(self, kind: str) -> None:
         self._pending_kind = kind

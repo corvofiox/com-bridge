@@ -399,29 +399,92 @@ def register_lazy_batch(batch_dir: str, paths: list, fid: str,
     with _PENDING_LOCK:
         _PENDING[batch_dir] = {"paths": list(paths), "rendered": False,
                                "lazy": True, "fid": fid, "peer": peer,
-                               "manifest": list(manifest), "fetched": False}
+                               "manifest": list(manifest), "fetched": False,
+                               "pulling": False}
+
+
+# --- 传输进度(给 GUI 浮窗用; 0.5.17) ------------------------------------
+
+_PROGRESS_LOCK = threading.Lock()
+_PROGRESS: dict = {"active": False, "name": "", "done": 0, "total": 0,
+                   "speed": 0.0, "state": "", "error": "", "ts": 0.0}
+
+
+def transfer_progress() -> dict:
+    """当前(或刚结束的)拉取进度 —— gui._tick_transfer 每 0.5s 读一次。"""
+    with _PROGRESS_LOCK:
+        return dict(_PROGRESS)
+
+
+def _prog_start(name: str, total: int) -> None:
+    with _PROGRESS_LOCK:
+        _PROGRESS.update(active=True, name=name, done=0, total=int(total),
+                         speed=0.0, state="pulling", error="",
+                         ts=time.time())
+
+
+def _prog_update(done: int, t0: float) -> None:
+    with _PROGRESS_LOCK:
+        dt = max(1e-6, time.monotonic() - t0)
+        _PROGRESS["done"] = int(done)
+        _PROGRESS["speed"] = done / dt / 1048576.0
+        _PROGRESS["ts"] = time.time()
+
+
+def _prog_end(ok: bool, err: str = "") -> None:
+    with _PROGRESS_LOCK:
+        _PROGRESS["active"] = False
+        _PROGRESS["state"] = "done" if ok else "error"
+        _PROGRESS["error"] = err
+        _PROGRESS["ts"] = time.time()
 
 
 def _on_files_prepare(paths: list) -> bool:
-    """WM_RENDERFORMAT 之前调: 懒加载批次先把文件从对端拉过来(阻塞)。
+    """WM_RENDERFORMAT 之前调 —— **绝不阻塞**(0.5.17)。
 
-    返回 False = 没拉到 → 这次粘贴失败(不给 HDROP)。
+    0.5.16 在这里同步拉文件: 只要有人读剪贴板(资源管理器右键菜单就会读),
+    Explorer 的 UI 线程被 GetClipboardData 卡住十几秒 → 整个桌面"锁死"。
+    现在:
+      * 文件已就绪(fetched) → 返回 True(立刻交 HDROP);
+      * 还没拉 → 起后台线程去拉(进度浮窗显示), 本次返回 False → 拿到 NULL,
+        不卡桌面; 拉完后再粘贴/再右键 → fetched → 立刻成功。
     """
     for batch_dir, st in _find_by_paths(paths):
         if not st.get("lazy") or st.get("fetched"):
             continue
-        ok, msg = _pull_batch(batch_dir, st)
-        if not ok:
-            try:
-                print(f"[clip] !! 粘贴时拉取失败: {msg}", flush=True)
-            except Exception:  # noqa: BLE001
-                pass
-            return False
-        with _PENDING_LOCK:
-            cur = _PENDING.get(batch_dir)
-            if cur is not None:
-                cur["fetched"] = True
+        _start_pull_async(batch_dir)
+        return False
     return True
+
+
+def _start_pull_async(batch_dir: str) -> None:
+    """起后台线程拉取(同一批只跑一个)。"""
+    with _PENDING_LOCK:
+        st = _PENDING.get(batch_dir)
+        if st is None or st.get("pulling") or st.get("fetched"):
+            return
+        st["pulling"] = True
+    threading.Thread(target=_pull_worker, args=(batch_dir,),
+                     daemon=True, name="ClipPull").start()
+
+
+def _pull_worker(batch_dir: str) -> None:
+    with _PENDING_LOCK:
+        st = dict(_PENDING.get(batch_dir) or {})
+    ok, msg = (False, "批次不存在")
+    if st:
+        ok, msg = _pull_batch(batch_dir, st)
+    with _PENDING_LOCK:
+        cur = _PENDING.get(batch_dir)
+        if cur is not None:
+            cur["pulling"] = False
+            if ok:
+                cur["fetched"] = True
+    if not ok:
+        try:
+            print(f"[clip] !! 拉取失败: {msg}", flush=True)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _pull_batch(batch_dir: str, st: dict):
@@ -442,6 +505,11 @@ def pull_files(host: str, port: int, fid: str, manifest: list,
     except OSError as exc:
         return False, f"连不上 {host}:{port} ({exc})"
     total = sum(int(e.get("size", 0)) for e in manifest)
+    if len(manifest) == 1:
+        _pname = str(manifest[0].get("name") or "文件")
+    else:
+        _pname = f"{len(manifest)} 个文件"
+    _prog_start(_pname, total)
     try:
         print(f"[clip] 粘贴 → 向 {host} 拉取 {len(manifest)} 个文件"
               f"({total / 1048576:.1f} MB)…", flush=True)
@@ -484,6 +552,7 @@ def pull_files(host: str, port: int, fid: str, manifest: list,
                 cur_fh.write(payload)
                 cur_left -= len(payload)
                 got += len(payload)
+                _prog_update(got, t0)
             elif kind == K_FILE_END:
                 if cur_fh is not None:
                     cur_fh.close()
@@ -513,6 +582,7 @@ def pull_files(host: str, port: int, fid: str, manifest: list,
         except OSError:
             pass
         dt = max(1e-6, time.monotonic() - t0)
+        _prog_end(ok, "" if ok else err)
         if ok:
             try:
                 print(f"[clip] 拉取完成 {got / 1048576:.1f} MB 用时 {dt:.1f}s",
@@ -521,6 +591,7 @@ def pull_files(host: str, port: int, fid: str, manifest: list,
                 pass
         return ok, ("ok" if ok else err)
     except OSError as exc:
+        _prog_end(False, str(exc))
         return False, f"拉取中断: {exc}"
     finally:
         try:

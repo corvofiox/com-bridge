@@ -349,6 +349,21 @@ python -m com_bridge.loopback_test --seconds 12 --tone-hz 440
     * 兼容: 旧 eager 路径(saved 非空)保留; 顺手修 `_handle` ACK 竞态(ACK 改到落盘/emit 之后)。
     * 回归锁: `tests/test_clip_lazy.py`(5 项)。
 
+61. **0.5.17: 修 0.5.16 的桌面锁死 + 传输进度浮窗(2026-12-17)**。
+    * 用户实测: 副机复制视频 → 主机**只是右键**(没点粘贴)就触发传输, 且完成前**整个桌面
+      无响应** 15s。根因: 资源管理器右键菜单会读剪贴板 CF_HDROP → WM_RENDERFORMAT →
+      0.5.16 在回调里**同步**拉文件 → Explorer 的 UI 线程卡在 GetClipboardData → 桌面冻结。
+      (Windows 无法区分"菜单读"与"粘贴": 任何 GetClipboardData 都触发延迟渲染。)
+    * 修: `_on_files_prepare` 不再阻塞 —— 未就绪 → 起后台线程(`_pull_worker`)拉 + 立刻
+      返回 False(Explorer 拿 NULL, 不卡桌面); 拉完 fetched=True, 再粘贴/右键才交 HDROP。
+      `pulling` 标记防重复线程。
+    * 新: 传输进度浮窗 `gui_windows.TransferWindow` —— 无边框置顶、鼠标旁、进度条+
+      百分比+速度; 只在光标所在机的 GUI 显示(server: not edge.is_outside;
+      agent: not _host_has_control); 完成显示"接收完成 · 可以粘贴了"2.5s 后隐藏。
+      数据源 `clip_transfer.transfer_progress()`(active/name/done/total/speed/state/error/ts),
+      `gui._poll` 每 0.5s 驱动。
+    * 回归锁: `tests/test_clip_lazy.py::test_prepare_never_blocks` 等。
+
 
 ### 开机自启(静默, 不需要管理员)
 

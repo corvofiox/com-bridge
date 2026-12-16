@@ -431,3 +431,138 @@ class LogWindow(_BaseWindow):
         """重开时重启补日志循环(hide 取消后无人再排)。"""
         if self._timer is None:
             self._tick()
+
+
+class TransferWindow:
+    """传输进度浮窗(0.5.17 用户要求: "增加一个传输进度窗口, 跟随鼠标所在机出现,
+    实时显示传输进度")。
+
+    * 无边框、置顶、出现在鼠标旁边;
+    * 由 gui.ComBridgeGui._poll 每 0.5s 调 update(info) / hide();
+    * info 来自 clip_transfer.transfer_progress()。
+    """
+
+    def __init__(self, master: tk.Misc, app) -> None:
+        self.master = master
+        self.app = app
+        self.win: tk.Toplevel | None = None
+        self._title: tk.Label | None = None
+        self._name: tk.Label | None = None
+        self._bar: ttk.Progressbar | None = None
+        self._pct: tk.Label | None = None
+
+    def _create(self) -> tk.Toplevel:
+        w = tk.Toplevel(self.master)
+        w.withdraw()
+        w.overrideredirect(True)
+        try:
+            w.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        w.configure(background=T.CARD_BORDER)
+        box = tk.Frame(w, background=T.BG)
+        box.pack(fill="both", expand=True, padx=1, pady=1)
+        self._title = tk.Label(box, text="正在接收文件…", background=T.BG,
+                               foreground=T.TEXT, font=T.FONT_SUBTITLE,
+                               anchor="w")
+        self._title.pack(fill="x", padx=T.sp(14), pady=(T.sp(10), 0))
+        self._name = tk.Label(box, text="", background=T.BG,
+                              foreground=T.TEXT_MUTED, font=T.FONT_UI_SMALL,
+                              anchor="w")
+        self._name.pack(fill="x", padx=T.sp(14), pady=(T.sp(2), T.sp(6)))
+        row = tk.Frame(box, background=T.BG)
+        row.pack(fill="x", padx=T.sp(14), pady=(0, T.sp(12)))
+        self._bar = ttk.Progressbar(row, orient="horizontal",
+                                    mode="determinate", maximum=1000)
+        self._bar.pack(side="left", fill="x", expand=True)
+        self._pct = tk.Label(row, text="", background=T.BG,
+                             foreground=T.TEXT, font=T.FONT_UI_SMALL,
+                             anchor="e", width=16)
+        self._pct.pack(side="right", padx=(T.sp(8), 0))
+        w.geometry(f"{T.sp(380)}x{T.sp(112)}")
+        self.win = w
+        return w
+
+    def _ensure(self) -> tk.Toplevel:
+        if self.win is not None:
+            try:
+                if self.win.winfo_exists():
+                    return self.win
+            except tk.TclError:
+                pass
+        return self._create()
+
+    @staticmethod
+    def _place(w: tk.Toplevel) -> None:
+        """放到鼠标旁边(夹在屏幕内) —— "跟随鼠标所在机出现"。"""
+        try:
+            import ctypes
+            from ctypes import wintypes
+            pt = wintypes.POINT()
+            if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+                w.update_idletasks()
+                ww, wh = w.winfo_width(), w.winfo_height()
+                sw, sh = w.winfo_screenwidth(), w.winfo_screenheight()
+                x = min(max(0, pt.x + 20), max(0, sw - ww))
+                y = min(max(0, pt.y + 20), max(0, sh - wh))
+                w.geometry(f"+{x}+{y}")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def update(self, info: dict) -> None:
+        w = self._ensure()
+        state = str(info.get("state") or "")
+        total = int(info.get("total") or 0)
+        done = int(info.get("done") or 0)
+        if state == "error":
+            self._title.configure(text="接收失败", foreground=T.DANGER)
+            self._name.configure(text=(str(info.get("error") or ""))[:80])
+        elif state == "done":
+            self._title.configure(text="接收完成 · 可以粘贴了",
+                                  foreground=T.SUCCESS)
+            self._name.configure(text=str(info.get("name") or ""))
+        else:
+            self._title.configure(text="正在接收文件…", foreground=T.TEXT)
+            self._name.configure(text=str(info.get("name") or ""))
+        frac = (done / total) if total > 0 else 0.0
+        if state == "done":
+            frac = 1.0
+        try:
+            self._bar["value"] = int(max(0.0, min(1.0, frac)) * 1000)
+        except tk.TclError:
+            pass
+        if state == "done":
+            self._pct.configure(text="100%")
+        elif state == "error":
+            self._pct.configure(text="失败")
+        else:
+            speed = float(info.get("speed") or 0.0)
+            self._pct.configure(text=f"{frac * 100:.0f}% · {speed:.1f} MB/s")
+        try:
+            shown = (self.win is not None and bool(self.win.winfo_exists())
+                     and bool(self.win.winfo_ismapped()))
+        except tk.TclError:
+            shown = False
+        w.deiconify()
+        w.lift()
+        try:
+            w.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        if not shown:
+            self._place(w)
+
+    def hide(self) -> None:
+        try:
+            if self.win is not None and self.win.winfo_exists():
+                self.win.withdraw()
+        except tk.TclError:
+            pass
+
+    def destroy(self) -> None:
+        try:
+            if self.win is not None and self.win.winfo_exists():
+                self.win.destroy()
+        except tk.TclError:
+            pass
+        self.win = None
