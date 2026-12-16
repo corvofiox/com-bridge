@@ -666,7 +666,43 @@ def return_edge_side(pc_side: str) -> str:
             "top": "bottom", "bottom": "top"}[pc_side]
 
 
-def position_fraction(x: int, y: int, side: str) -> float:
+def _monitors_or_virtual() -> list[ScreenRect]:
+    """当前所有显示器的矩形; 取不到(无头环境/异常)时退回虚拟桌面包围盒。"""
+    try:
+        ms = enumerate_monitors()
+    except Exception:  # noqa: BLE001
+        ms = []
+    return ms or [virtual_desktop()]
+
+
+def _bounds_of(ms: list[ScreenRect]) -> ScreenRect:
+    """给定显示器列表的包围盒(与 virtual_desktop() 同语义)。"""
+    return ScreenRect(min(m.left for m in ms), min(m.top for m in ms),
+                      max(m.right for m in ms), max(m.bottom for m in ms))
+
+
+def _edge_monitors(side: str, ms: list[ScreenRect]) -> list[ScreenRect]:
+    """贴着虚拟桌面 side 边界的那一块(或几块)显示器。
+
+    ★ 跨越边只存在于**贴着最外侧边界**的显示器上。副机双屏时(左 1920x1080
+      @0,0 + 右 2560x1600 @1920,-290), 虚拟桌面 4480x1600 @(0,-290),
+      但 left 边(x=0)只有那块 1920x1080 屏有, 沿边实际可达的 y 只有 0..1079
+      —— 不是包围盒的 -290..1310。
+    """
+    b = _bounds_of(ms)
+    if side == "left":
+        sel = [m for m in ms if m.left == b.left]
+    elif side == "right":
+        sel = [m for m in ms if m.right == b.right]
+    elif side == "top":
+        sel = [m for m in ms if m.top == b.top]
+    else:
+        sel = [m for m in ms if m.bottom == b.bottom]
+    return sel or ms
+
+
+def position_fraction(x: int, y: int, side: str,
+                      monitors: list[ScreenRect] | None = None) -> float:
     """把光标位置换算成 [0,1] 的**比例**(沿跨越边的切向)。
 
     照搬 Deskflow 的 mapToFraction: 跨屏时传递的是**比例**而不是像素,
@@ -674,11 +710,26 @@ def position_fraction(x: int, y: int, side: str) -> float:
     例如主机 1920x1080 在 y=540(50%) 处出去, 副机 1366x768 就在 y=384
     (同样 50%) 处进来 —— 若直接传像素, 1080 屏的 540 落到 768 屏上会
     偏低/偏高的位置。
+
+    ★★ 分母必须是**光标所在那块显示器**的切向长度, 不能是虚拟桌面包围盒
+       (2026-12-16 修)。副机双屏: 左 1920x1080 @(0,0)、右 2560x1600
+       @(1920,-290) -> 包围盒 4480x1600 @(0,-290)。回传边(left, x=0)只有
+       左屏有, 光标可达 y∈[0,1079]; 拿 1600 当分母时 f 只落在 [0.182,0.856]
+       —— 从屏顶(y=0)退出, 主机 1080 屏上落到 y=196(18%); 从屏底(1079)
+       退出落到 y=925(86%)。用户报的"回主机时指针相对位置有时不正确"
+       就是这个: 中段几乎一致, 越靠上下两端偏差越大(最多 ~18% 屏高)。
     """
-    d = virtual_desktop()
+    ms = monitors if monitors is not None else _monitors_or_virtual()
+    m = None
+    for r in ms:
+        if r.left <= x < r.right and r.top <= y < r.bottom:
+            m = r
+            break
+    if m is None:
+        m = _bounds_of(ms)
     if side in ("left", "right"):
-        return (y - d.top + 0.5) / max(1, d.height)
-    return (x - d.left + 0.5) / max(1, d.width)
+        return (y - m.top + 0.5) / max(1, m.height)
+    return (x - m.left + 0.5) / max(1, m.width)
 
 
 # 进入点向屏内推入的像素数(照搬 Deskflow 的 jumpZone 语义)。
@@ -709,7 +760,8 @@ def _frac_to_axis(f: float, extent: int, origin: int) -> int:
     return int(f * extent) + origin
 
 
-def fraction_to_pixel(f: float, side: str) -> tuple[int, int]:
+def fraction_to_pixel(f: float, side: str,
+                      monitors: list[ScreenRect] | None = None) -> tuple[int, int]:
     """把比例换算成**本机**进入边**内侧**的像素坐标(照搬 mapToPixel)。
 
     ★ 与 Deskflow avoidJumpZone 对齐: 落点不在边上, 而是向屏内推入
@@ -718,23 +770,49 @@ def fraction_to_pixel(f: float, side: str) -> tuple[int, int]:
       朝主机的抖动就把光标弹回去, 手感表现为"进不去, 一进去就弹回"。
       推入后进入点与边缘之间有一段死区, 必须真正朝主电脑移动越过它
       才会回传, 与 Deskflow 的跳入区行为一致。
+
+    ★★ 落点也按**贴边那块显示器**的切向长度还原(2026-12-16 修, 与
+      position_fraction 对称)。旧实现按虚拟桌面包围盒还原: 副机双屏时
+      主机 f=0.17 会被还原成 y=-14(左屏上边界之外, 光标被系统钳到未知
+      位置), f=0.404 → y=357 而不是左屏 40% 处(436) —— 去程落点同样偏。
+      若一条边上有几块屏共占(上下/左右叠放), 按各屏切向长度加权分摊
+      [0,1], 屏幕越"高/长"分到的比例越大。
     """
-    d = virtual_desktop()
+    ms = monitors if monitors is not None else _monitors_or_virtual()
     f = min(max(f, 0.0), 1.0)
+    edges = _edge_monitors(side, ms)
+    vertical = side in ("left", "right")
+    if len(edges) == 1:
+        m, lf = edges[0], f
+    else:
+        edges = sorted(edges, key=(lambda r: (r.top, r.height)) if vertical
+                       else (lambda r: (r.left, r.width)))
+        spans = [(r.height if vertical else r.width) for r in edges]
+        total = sum(spans) or 1
+        t = f * total
+        acc = 0.0
+        m, lf = edges[-1], 1.0
+        for i, r in enumerate(edges):
+            sp = spans[i]
+            if t < acc + sp or i == len(edges) - 1:
+                m = r
+                lf = min(max((t - acc) / max(1, sp), 0.0), 1.0)
+                break
+            acc += sp
     if side == "left":
         # 主电脑在左侧: 从左边缘进入, 落点向右(屏内)推
-        y = _frac_to_axis(f, d.height, d.top)
-        return d.left + ENTRY_JUMP_ZONE_PX, \
-            max(d.top, min(d.bottom - 1, y))
+        y = _frac_to_axis(lf, m.height, m.top)
+        return m.left + ENTRY_JUMP_ZONE_PX, \
+            max(m.top, min(m.bottom - 1, y))
     if side == "right":
-        y = _frac_to_axis(f, d.height, d.top)
-        return d.right - 1 - ENTRY_JUMP_ZONE_PX, \
-            max(d.top, min(d.bottom - 1, y))
+        y = _frac_to_axis(lf, m.height, m.top)
+        return m.right - 1 - ENTRY_JUMP_ZONE_PX, \
+            max(m.top, min(m.bottom - 1, y))
     if side == "top":
-        x = _frac_to_axis(f, d.width, d.left)
-        return max(d.left, min(d.right - 1, x)), d.top + ENTRY_JUMP_ZONE_PX
-    x = _frac_to_axis(f, d.width, d.left)
-    return max(d.left, min(d.right - 1, x)), d.bottom - 1 - ENTRY_JUMP_ZONE_PX
+        x = _frac_to_axis(lf, m.width, m.left)
+        return max(m.left, min(m.right - 1, x)), m.top + ENTRY_JUMP_ZONE_PX
+    x = _frac_to_axis(lf, m.width, m.left)
+    return max(m.left, min(m.right - 1, x)), m.bottom - 1 - ENTRY_JUMP_ZONE_PX
 
 
 def get_cursor_pos() -> tuple[int, int]:
