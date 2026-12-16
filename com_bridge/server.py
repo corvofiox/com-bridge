@@ -1021,6 +1021,10 @@ class Server:
         ratio_target = 1.0
         _next_rate_update = 0.0
         self._next_level_fix = 0.0
+        self._refill = False
+        self._low_since = None
+        self._devpos_last_pos = -1
+        self._devpos_last_q = 0
         LEVEL_HIGH_FACTOR = 1.5
         LEVEL_FIX_COOLDOWN_S = 0.25
         DROP_MS_MAX = 8.0
@@ -1037,6 +1041,28 @@ class Server:
             with self._lock:
                 peer_buf = self._peer
                 level_ms = peer_buf.buffered_ms() if peer_buf else 0.0
+                now_s = time.monotonic()
+                # ★ v0.5 水位见底后的"攒回"模式(决策 47): 速率匹配后消费==到达,
+                #   水位只会在异常(agent 重启/长时间丢包)后停在低位 —— 没有任何
+                #   机制能把它加回来(实测: 对端重启后水位永久卡 0, 欠载 200/s).
+                #   规则: 持续 0.3s 低于 0.3×目标 → 暂停消费(只补静音维持设备),
+                #   队列以 1000ms/s 回涨, 到目标即恢复。
+                if primed and self._refill:
+                    if level_ms >= self.jitter_ms:
+                        self._refill = False
+                        print(f"[server] 水位已攒回({level_ms:.0f}ms) -> 恢复消费",
+                              flush=True)
+                elif (primed and peer_buf is not None
+                        and level_ms < self.jitter_ms * 0.3):
+                    if self._low_since is None:
+                        self._low_since = now_s
+                    elif now_s - self._low_since >= 0.3:
+                        self._refill = True
+                        self._low_since = None
+                        print(f"[server] 水位见底({level_ms:.0f}ms 持续 0.3s) -> "
+                              f"暂停消费, 攒回抖动缓冲", flush=True)
+                else:
+                    self._low_since = None
                 if not primed:
                     # 起播: 等 peer 队列里**真的有数据**再开始写。
                     # ★ 不能用 avail > 0 当条件 —— 渲染缓冲初始就是空的,
@@ -1115,9 +1141,28 @@ class Server:
                 #    抖动/突发/窗口边界噪声都被回归平均掉 → 长期只有 ppm 级漂移。
                 # ② 水位: 只在 > 1.5×目标 时做一次交叉淡化滑窗丢弃(带内不动)。
                 #    ratio 不再参与水位控制 —— 旧控制器每轮都在动它才会满量程摆。
-                now_s = time.monotonic()
-                consumed = self._written_total - padding
-                self._render_rate.note(now_s, float(consumed))
+                # ★ 设备真实消费速率: IAudioClock.GetPosition (pos, qpc)
+                #   —— 位置是设备**真正已播放**的帧数(独立于我们写了多少),
+                #   实测本机 384000 单位/s = 8×48000, 实际≈-0.31% 慢于名义;
+                #   时间直接用同源的 qpc(100ns), 无跨时钟误差。
+                #   取不到时降级: consumed = 已写 − 仍在缓冲(要求 padding 稳)。
+                _dpos = self._ren.device_position()
+                if _dpos is not None:
+                    _dp, _dq = _dpos
+                    if _dp != self._devpos_last_pos:
+                        self._render_rate.note(
+                            _dq / 10_000_000.0,
+                            _dp * (self._ren.rate / self._ren.clk_freq))
+                        self._devpos_last_pos = _dp
+                    elif (self._devpos_last_q
+                          and _dq - self._devpos_last_q > 2_500_000):
+                        # 设备 0.25s 没往前走(欠载停顿/未起播) → 时间轴断了,
+                        # 清窗重估; 否则静止段的"斜率≈0"会把 ratio 拉跑
+                        self._render_rate.reset()
+                    self._devpos_last_q = _dq
+                else:
+                    consumed = self._written_total - padding
+                    self._render_rate.note(now_s, float(consumed))
                 arrival = peer_buf.arrival_rate if peer_buf else 0.0
                 if now_s >= _next_rate_update:
                     _next_rate_update = now_s + 0.5
@@ -1171,6 +1216,8 @@ class Server:
                 #   这里保持原逻辑, 不引入不必要的风险。
 
                 budget = max(0, min(avail, render_target - padding))
+                if self._refill:
+                    budget = 0        # 攒回模式: 不消费音频, 让队列回涨
                 pop_budget = max(budget, 0)
 
                 peer = None

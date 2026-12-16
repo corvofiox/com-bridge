@@ -271,3 +271,55 @@ def test_agent_silence_pacing_uses_device_qpc():
     assert "timeout_s=0.002 if _in_sil" in src, "静音模式必须短超时轮询"
     assert "cap.rate // 4" not in src, "250ms catch-up 大突发必须移除"
     assert "_silence_anchor_qpc" in src
+
+
+# =====================================================================
+# 4. 设备时钟(IAudioClock) + 水位见底后的"攒回"模式 (0.5.1 补)
+#    —— 真机 0.5.0 实测暴露: 速率对上后消费==到达, 一旦水位被异常
+#    (agent 重启/长时间丢包)打到 0, 没有任何机制能把它加回来 → 水位
+#    永久卡 0、欠载 200/s、见底涨个不停。实测有 IAudioClock 可取到设备
+#    真实位置(384000 单位/s = 8×48k, 实际比名义慢 0.31%)。
+# =====================================================================
+
+def test_audio_clock_interface_declared():
+    assert hasattr(audio_mod, "IAudioClock")
+    assert hasattr(audio_mod, "IID_IAudioClock")
+    names = []
+    for m in audio_mod.IAudioClock._methods_:
+        # comtypes COMMETHOD 的 name 在 m[1]
+        names.append(getattr(m, "name", None) or (m[1] if len(m) > 1 else ""))
+    joined = " ".join(str(n) for n in names)
+    for want in ("GetFrequency", "GetPosition", "GetCharacteristics"):
+        assert want in joined, f"IAudioClock 缺方法 {want}: {names}"
+
+
+def test_renderer_probes_device_clock():
+    src = inspect.getsource(audio_mod.LoopbackRenderer.start)
+    assert "IAudioClock" in src
+    assert "GetService" in src
+    assert "GetFrequency" in src
+    assert hasattr(audio_mod.LoopbackRenderer, "device_position")
+    pos_src = inspect.getsource(audio_mod.LoopbackRenderer.device_position)
+    assert "GetPosition" in pos_src
+    assert "clk_freq" in pos_src
+
+
+def test_render_loop_measures_device_rate_with_clock():
+    """设备消费速率必须来自 IAudioClock 位置(独立于写入量), 有降级代理。"""
+    src = inspect.getsource(Server._render_loop)
+    assert "device_position" in src
+    assert "clk_freq" in src
+    assert "_devpos_last_pos" in src, "必须处理设备位置停滞(清窗)"
+    assert "consumed = self._written_total - padding" in src, "必须有降级代理"
+
+
+def test_render_loop_refills_when_level_drained():
+    """水位见底(持续 0.3s < 0.3×目标)必须暂停消费攒回, 不能永久卡 0。"""
+    src = inspect.getsource(Server._render_loop)
+    assert "_refill" in src
+    assert "_low_since" in src
+    assert "攒回" in src
+    # refill 时必须强制不消费(在 budget 计算之后)
+    i_budget = src.index("budget = max(0, min(avail, render_target - padding))")
+    i_refill = src.index("if self._refill:", i_budget)
+    assert i_refill > i_budget

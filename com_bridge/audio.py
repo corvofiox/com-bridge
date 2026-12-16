@@ -74,6 +74,23 @@ class IAudioRenderClient(IUnknown):
     )
 
 
+IID_IAudioClock = GUID("{CD63314F-3FBA-4a1b-812C-EF96358728E7}")
+
+
+class IAudioClock(IUnknown):
+    """WASAPI 渲染流的设备时钟(实测: 共享模式下 GetService 可取到)."""
+    _iid_ = IID_IAudioClock
+    _methods_ = (
+        COMMETHOD([], HRESULT, "GetFrequency",
+                  (["out"], P(UINT64), "pu64Frequency")),
+        COMMETHOD([], HRESULT, "GetPosition",
+                  (["out"], P(UINT64), "pu64Position"),
+                  (["out"], P(UINT64), "pu64QPCPosition")),
+        COMMETHOD([], HRESULT, "GetCharacteristics",
+                  (["out"], P(UINT32), "pdwCharacteristics")),
+    )
+
+
 class LoopbackCapture:
     """本机整机音频 loopback 采集。"""
 
@@ -352,6 +369,9 @@ class LoopbackRenderer:
         self._ac = None
         self._rc = None
         self._rc_raw = None      # GetService 返回的 IUnknown: 必须持有防 GC
+        self._clk = None         # IAudioClock: 设备播放位置(v0.5)
+        self._clk_raw = None
+        self.clk_freq = 0        # 位置计数频率(实测 384000 = 8×48k)
         self._dev = None
         self._thread = None      # start() 所在线程: COM 线程亲和
         self.rate = 0
@@ -395,6 +415,20 @@ class LoopbackRenderer:
         self._rc = POINTER(IAudioRenderClient)(
             ctypes.cast(out, ctypes.c_void_p).value
         )
+        # ★★★ v0.5: IAudioClock(决策 47) —— 设备真实播放位置, 独立于
+        #   "我们写了多少"。共享模式下设备时钟可与名义 48000 差 0.2~0.5%
+        #   (真机实测本机 ≈ -0.31%), 必须直接量它才能把 ratio 一次调准。
+        #   取不到时降级为"已写−仍在缓冲"的代理量(见 server._render_loop)。
+        try:
+            _craw = ac.GetService(ctypes.byref(IID_IAudioClock))
+            self._clk_raw = _craw
+            self._clk = _craw.QueryInterface(IAudioClock)
+            self.clk_freq = int(self._clk.GetFrequency())
+        except Exception as _exc:  # noqa: BLE001
+            print(f"[audio] IAudioClock 不可用({_exc}); 设备速率改用写入量代理",
+                  flush=True)
+            self._clk = None
+            self.clk_freq = 0
         self._ac = ac
         self._dev = dev
         ac.Start()
@@ -442,6 +476,21 @@ class LoopbackRenderer:
         if self._ac is None:
             return 0
         return self.buffer_frames - self._ac.GetCurrentPadding()
+
+    def device_position(self):
+        """设备已播放位置: (pos_units, qpc_100ns) 或 None。
+
+        单位: 每帧 = clk_freq/rate 个位置计数(实测 clk_freq=384000, 8×48k)
+        → 帧数 = pos * rate / clk_freq。qpc 与位置同源(同一次 GetPosition
+        返回), 用它做时间轴不会有跨时钟误差。
+        """
+        if self._clk is None or self.clk_freq <= 0:
+            return None
+        try:
+            pos, qpc = self._clk.GetPosition()
+            return int(pos), int(qpc)
+        except Exception:  # noqa: BLE001
+            return None
 
     def stop(self) -> None:
         ac, self._ac = self._ac, None
