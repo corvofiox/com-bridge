@@ -219,6 +219,11 @@ python -m com_bridge.loopback_test --seconds 12 --tone-hz 440
       1. **检测 + 提示(不漏诊)**: 新增 `com_bridge/uipi.py` —— `blocks_injection()` 纯判据 + `foreground_info()`(pid/进程名/是否提权) + 节流 0.25s 的 `UipiWatch`。agent 的 `_on_input_event` 节流调用 `_note_uipi()`: 命中就计数(`stats["uipi_blocked"]` / `uipi_blocked_now`), 并在前台进程变化时打一行 `[agent] !! 前台是提权窗口(X) —— 本进程未提权, 注入会被系统 UIPI 静默拦截(鼠标/键盘无响应)。解决: 以管理员身份运行 Com Bridge, 或在界面里开启「管理员自启」`, 前台恢复时再打一行"注入恢复"。**不改变注入行为**(注入照发, 被丢是系统的事)。状态窗口"输入链路"新增「注入权限」一行: 红=被拦截(带进程名)、琥珀=普通权限(未提权)、绿=管理员权限。
       2. **「管理员自启」开关(真解)**: 设置卡新增「管理员自启」行(盾牌图标), 调既有的 `elevated.request_elevated("install"/"uninstall")` 注册/移除「登录计划任务 + RunLevel Highest」(登录时静默以管理员启动, 之后零 UAC)。**会弹一次 UAC** —— 仅当用户主动点这个开关时; 普通「开机自启」(HKCU Run)那条静默路径不受影响(仍受既有测试锁定"不得弹 UAC")。两者互斥: 开管理员自启自动关掉 HKCU Run 的普通自启; 有管理员自启任务时拒绝再开普通自启 —— 否则登录时两个实例抢单实例互斥量, 谁先抢到看运气(普通权限那个先到 = 管理员自启白开)。注册发生在提权子进程, 父进程 `done()` 里必须 `invalidate_task_cache()`(见决策 36 的父/子进程缓存坑)。
     * 回归锁: `tests/test_uipi.py`(判据真值表 / 节流 / 前台恢复 / 探针异常不抛 / agent 接入 / 状态窗口三档 / 管理员自启开关)。
+45. **半开连接会永久卡死控制通道: 单客户端 accept 循环 + `_serve` 无空闲检测**(2026-12-16 实测)。
+    * 现象: 12:50 起副机日志一直 `控制通道断开 -> 每 5s 重连一次`, 重连全部失败, 但输入/音频 UDP 照常; 主电脑日志 `agent 已连接` 再也不出现。直到重启主电脑服务端才恢复(80 多分钟)。
+    * 根因: `ControlServer` 是**单客户端**, 且 `accept` 与 `_serve` 在同一个线程。网络路径/NAT 变化后旧连接**半开**(对端不再发包但没发 FIN), `_serve` 的读循环把 `socket.timeout` 直接 `continue` → recv 永远超时循环、accept 永远轮不到; 监听 socket 仍在(Get-NetTCPConnection 显示 Listen)但新连接只进 backlog(1)无人接手 → agent 重连 SYN 超时。另外 `_serve` 的异常(如 SYNCREPLY 的 `sendall` 原本未包 try)会直接杀死 accept 线程。
+    * 修法: ① `ControlServer.IDLE_TIMEOUT_S = 15.0`(agent 每 5s 一次 SYNC, 3 次没来必然已死), 读超时分支检查 `time.monotonic() - last_rx >= IDLE_TIMEOUT_S` 就 break、关会话回到 accept; 读超时取 `min(10.0, IDLE_TIMEOUT_S)` 兼作检查节拍。② `run()` 里 `_serve(conn)` 包 `except Exception: pass`(单会话任何异常不得杀死 accept 循环)。③ SYNCREPLY 的 `sendall` 包 `try/except OSError`。
+    * 回归锁: `tests/test_control_idle.py`(常量量级 / 半开连接清掉后新客户端能连上并对时 / 三处源码守卫)。
 
 
 ### 开机自启(静默, 不需要管理员)
