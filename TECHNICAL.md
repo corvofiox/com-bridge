@@ -258,6 +258,11 @@ python -m com_bridge.loopback_test --seconds 12 --tone-hz 440
     * 修法: 新增纯函数 `input.soft_edge_target(x,y,dx,dy)` (可传 monitors 供单测) + agent `_on_input_event` 在 `inj.move_relative` 之后调 `_soft_edge(ev.a, ev.b)`: 光标贴某显示器边界且仍朝外推、切向超出相邻屏范围 → 把切向夹进相邻屏并落到贴边内侧(ENTRY_JUMP_ZONE_PX)。副机实测期望: 2K 屏顶部 y<0 → (1907,0), 底部 y>1079 → (1907,1079); 中间重叠带 / 主屏→2K 方向 / 单屏一律不干预; 计数 `soft_edges`。
     * 回归锁: `tests/test_soft_edge.py` (顶/底/中/倒向/单屏/竖向 + agent 接线与统计)。
 
+50. **回程落点「偶尔不对」的诊断埋点(0.5.6, 2026-12-16)**。
+    * 用户报「副机回主机时落点相对位置不总是正确, 偶发（例如从下方回程指针跑到主机上半部分）」, 无固定模式。已知: 0.5.4 后 `回程定位` 的 (px,py) 与 `回程方位 f` 数学上完全一致(日志 84+ 对)；0.5.5 后 host/agent 的 交接/回程 计数也一一对应(12/12、11/11, 无丢包)。待查。
+    * 埋点: agent `回程方位` 行加采样坐标 `xy=(x,y)`；server `_on_return_event` 的 EV_MOUSE_MOVE_REL 分支加 `回程位移 dx=.. dy=.. 光标=(..)`（绝对定位后的相对位移会把光标再挪, 合并批可达几十~上百像素）。
+    * 回归锁: `tests/test_return_diag_log.py`。
+
 
 ### 开机自启(静默, 不需要管理员)
 

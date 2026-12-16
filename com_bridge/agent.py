@@ -1694,8 +1694,8 @@ class Agent:
             frac_q = int(round(min(max(f, 0.0), 1.0) * 65535))
             self._input_tx.send(InputEvent(EV_MOUSE_RETURN, 0, 0,
                                            frac_q, 0, now_us()))
-            print(f"[agent] 回程方位 -> f={f:.3f} (边={self._return_edge.side})",
-                  flush=True)
+            print(f"[agent] 回程方位 -> f={f:.3f} "
+                  f"(xy=({x},{y}) 边={self._return_edge.side})", flush=True)
         except Exception as exc:  # noqa: BLE001
             print(f"[agent] 发送回程方位失败: {exc}", flush=True)
 

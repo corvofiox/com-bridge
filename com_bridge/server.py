@@ -2231,6 +2231,10 @@ class Server:
                       f"[边={self.side}, f={f:.3f}]", flush=True)
             elif ev.type == EV_MOUSE_MOVE_REL:
                 inj.move_relative(ev.a, ev.b)
+                # 回程落点诊断(0.5.6): 绝对定位后紧跟的相对位移会把光标再挪
+                # (ev.a/ev.b 可能是合并批, 可达几十~上百像素) -> 打出来便于对账
+                print(f"[server] 回程位移 dx={ev.a} dy={ev.b} "
+                      f"光标={get_cursor_pos()}", flush=True)
             elif ev.type == EV_MOUSE_BUTTON:
                 inj.button(ev.code, bool(ev.flags & MB_DOWN))
             elif ev.type == EV_MOUSE_WHEEL:

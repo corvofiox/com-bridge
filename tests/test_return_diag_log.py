@@ -1,0 +1,25 @@
+"""0.5.6: 回程落点诊断日志 —— 追「偶尔落点错」的现场证据。
+
+- agent `回程方位` 行带上采样坐标 (x,y) 与 f 一起打, 可对账 f 是否等于 (y+0.5)/1080;
+- server 在 `_on_return_event` 的 EV_MOUSE_MOVE_REL 分支打 `回程位移 dx=.. dy=..`,
+  可核查绝对定位之后紧跟的相对位移把光标又挪了多少。
+"""
+
+from __future__ import annotations
+
+import inspect
+
+from com_bridge import agent as agent_mod
+from com_bridge import server as server_mod
+
+
+def test_agent_return_place_logs_sampled_xy():
+    src = inspect.getsource(agent_mod.Agent._send_return_place)
+    assert "xy=" in src
+    assert "f=" in src
+
+
+def test_server_logs_post_return_move():
+    src = inspect.getsource(server_mod.Server._on_return_event)
+    assert "回程位移" in src
+    assert "dx={ev.a} dy={ev.b}" in src
