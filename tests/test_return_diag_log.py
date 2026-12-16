@@ -37,9 +37,14 @@ def test_server_logs_cursor_before_return_place():
     assert "回程前光标=" in src
 
 
-def test_server_spawns_return_verify_after_placement():
-    """0.5.9: 回程定位后起忙等采样核对(+3/+10/+30/+100/+300ms)。"""
+def test_server_spawns_return_settler_after_placement():
+    """0.5.12: 回程定位后起落点守卫(没落上就重试绝对注入, 最多 8 次)。"""
     src = inspect.getsource(server_mod.Server._on_return_event)
-    assert "_spawn_return_verify(px, py)" in src
-    v = inspect.getsource(server_mod.Server._spawn_return_verify)
-    assert "+3=" in v and "hider_shown3=" in v and "retries=" in v
+    assert "_spawn_return_settler()" in src
+    v = inspect.getsource(server_mod.Server._spawn_return_settler)
+    assert "retries={tries}" in v
+    assert "range(8)" in v
+
+
+def test_server_settler_not_old_verify():
+    assert not hasattr(server_mod.Server, "_spawn_return_verify")

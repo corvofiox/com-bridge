@@ -2237,7 +2237,7 @@ class Server:
                 self._ret_place_ts = time.monotonic()
                 print(f"[server] 回程定位 -> ({px},{py}) "
                       f"[边={self.side}, f={f:.3f}] n={n}", flush=True)
-                self._spawn_return_verify(px, py)
+                self._spawn_return_settler()
             elif ev.type == EV_MOUSE_MOVE_REL:
                 self._apply_return_move(ev.a, ev.b)
             elif ev.type == EV_MOUSE_BUTTON:
@@ -2251,49 +2251,37 @@ class Server:
         except OSError:
             pass
 
-    def _spawn_return_verify(self, ex: int, ey: int) -> None:
-        """0.5.11 诊断+试验: 落点没落上就重试注入, 并记录当时的 hider 状态。
+    def _spawn_return_settler(self) -> None:
+        """0.5.12 修复: 回程定位后「没落上就重试」, 最多 8 次(每 6ms 一次)。
 
-        0.5.10 实证: 快速回程时 `回程定位` 与 `基准定位` 的 SendInput 都返回
-        n=1(系统接受了), 但 +3ms 光标 y 还在进入点 —— 注入被忽略/被撤销。
-        两个问题现在一起测:
-          ① +3ms 时 hider 是否还处于"显示中"(hidden=True) —— 0.5.10 只在
-             +300ms 查过(恒 False), 没看当时状态;
-          ② 若 +3ms 没落上, 每 6ms 重试一次 move_absolute(期望落点), 最多
-             5 次, 看哪次能落上(→ 说明是短暂的阻挡, 重试即可补偿, 顺带变成
-             修复)。
+        0.5.10 实证: 快速回程时最初的两次绝对注入(回程定位 + 基准定位)虽然
+        SendInput 都返回 1, +3ms 光标却还在进入点(注入被短暂挡掉, 原因未明);
+        0.5.11 试验性重试表明 6ms 间隔重试第 1~3 次就落上了 —— 是短暂阻挡。
+        这里把重试作为常驻修复: 每 6ms 看一次当前基准点(会跟着 _apply_return_move
+        的 dx/dy 更新), 没落上(±24px)就再绝对注入一次; 落上即停并打一行核对。
         """
-        def _run():
+        def _run() -> None:
             t0 = time.perf_counter()
-
-            def wait_until(t: float) -> None:
-                while time.perf_counter() - t0 < t:
+            tries = 0
+            for i in range(8):
+                while time.perf_counter() - t0 < 0.003 + 0.006 * i:
                     time.sleep(0.0005)
-
-            wait_until(0.003)
-            s0 = get_cursor_pos()
-            hid = getattr(self._hider, "hidden", None)
-            ok0 = abs(s0[0] - ex) <= 40 and abs(s0[1] - ey) <= 40
-            retries: list[tuple[int, int]] = []
-            if not ok0:
-                for i in range(5):
-                    wait_until(0.004 + 0.006 * i)
-                    InputInjector.move_absolute(ex, ey)
-                    time.sleep(0.001)
-                    rs = get_cursor_pos()
-                    retries.append(rs)
-                    if abs(rs[0] - ex) <= 40 and abs(rs[1] - ey) <= 40:
-                        break
-            samples = []
-            for at in (0.030, 0.100, 0.300):
-                wait_until(at)
-                samples.append(get_cursor_pos())
-            print(f"[server] 回程落点核对 期望=({ex},{ey}) +3={s0} "
-                  f"hider_shown3={hid} retries={retries} "
-                  f"+30={samples[0]} +100={samples[1]} +300={samples[2]} "
-                  f"{'OK' if ok0 else '!! 偏差'}", flush=True)
+                target = self._ret_place
+                if target is None:
+                    return
+                cur = get_cursor_pos()
+                if (abs(cur[0] - target[0]) <= 24
+                        and abs(cur[1] - target[1]) <= 24):
+                    print(f"[server] 回程落点核对 目标={target} "
+                          f"光标={cur} retries={tries} OK", flush=True)
+                    return
+                InputInjector.move_absolute(target[0], target[1])
+                tries += 1
+            print(f"[server] 回程落点核对 !! 重试 8 次仍未落上 "
+                  f"目标={self._ret_place} 光标={get_cursor_pos()}",
+                  flush=True)
         threading.Thread(target=_run, daemon=True,
-                         name="ReturnVerify").start()
+                         name="ReturnSettler").start()
 
     def _apply_return_move(self, dx: int, dy: int) -> None:
         """回程绝对定位后紧跟的那条相对位移(0.5.7)。
