@@ -1577,7 +1577,10 @@ class ComBridgeGui:
         # 0.5.18: 完成后自动消失更快(用户要求) —— 完成 1.0s / 失败 5.0s(来得及看原因)
         age = time.time() - float(info.get("ts") or 0.0)
         fresh = age < (5.0 if state == "error" else 1.0)
-        show = ((active or (state in ("done", "error") and fresh))
+        # ★ 0.5.19: 只有"真粘贴"(Ctrl+V / 右键后点粘贴)才显示浮窗 ——
+        #   仅右键(菜单读剪贴板)时 show=False, 即便后台正在拉也不显示。
+        show = (bool(info.get("show"))
+                and (active or (state in ("done", "error") and fresh))
                 and role is not None and self._cursor_on_me(role))
         if not show:
             if self._xfer_win is not None:

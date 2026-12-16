@@ -371,6 +371,17 @@ python -m com_bridge.loopback_test --seconds 12 --tone-hz 440
       清理后对端剪贴板路径已作废, 重新复制同一文件必须发新清单(新 fid)。
       回归锁: `tests/test_clipboard_sync.py::test_files_recopied_resends_manifest`。
 
+63. **0.5.19: 浮窗只在「真粘贴」时显示(2026-12-17 用户要求)**。
+    * 右键菜单读剪贴板也会触发拉取 → 浮窗一弹出来用户就知道"只是右键也显示"。要求:
+      仅 Ctrl+V 或右键后点"粘贴"才显示, 仅右键不显示(即便后台在传)。
+    * `clip_transfer._is_paste_gesture()`: 最近 0.8s 有右键按下(或正按着) = 菜单读, 不算;
+      否则算真粘贴。右键时刻: 20ms 轮询 `GetAsyncKeyState(VK_RBUTTON)` 的线程
+      (server 有低级钩子但 agent 没有 → 统一轮询), 收清单时启动。
+    * 进度 dict 新增 `show`: 收新清单重置 False; `_on_files_prepare` 判真粘贴才
+      `_mark_paste()` → True; `gui._tick_transfer` 要 `show` 才显示。
+    * 回归锁: `tests/test_clip_lazy.py::test_is_paste_gesture_window`,
+      `test_window_shows_only_on_real_paste`。
+
 
 ### 开机自启(静默, 不需要管理员)
 

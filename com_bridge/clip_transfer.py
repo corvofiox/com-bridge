@@ -393,9 +393,73 @@ def lookup_outgoing(fid: str):
         return _OUTGOING.get(fid)
 
 
+# --- "真粘贴"判定(0.5.19) -------------------------------------------------
+#
+# 用户要求: 只有真正触发粘贴(Ctrl+V, 或右键后点"粘贴")才显示传输窗口,
+# 仅右键(菜单会读剪贴板 CF_HDROP)不显示 —— 即便传输已经在后台跑。
+# 区分办法: 右键菜单的读紧跟在右键按下之后(实测几十 ms 内); 真粘贴要么是
+# Ctrl+V(没有右键), 要么是菜单点"粘贴"(右键已过去 >1s)。
+# 用一个 20ms 轮询 GetAsyncKeyState(VK_RBUTTON) 的小线程记右键时刻
+# (server 有低级钩子但 agent 没有, 这里统一用轮询, 两边都能用)。
+
+_RCLICK_WINDOW_S = 0.8      # 右键后这么久内的剪贴板读取 = 菜单读, 不算粘贴
+_RCLICK_POLL_S = 0.02
+_last_rclick = 0.0
+_rclick_started = False
+
+
+def _start_rclick_watcher() -> None:
+    global _rclick_started
+    if _rclick_started:
+        return
+    _rclick_started = True
+    threading.Thread(target=_rclick_watch, daemon=True,
+                     name="RClickWatch").start()
+
+
+def _rclick_watch() -> None:
+    global _last_rclick
+    try:
+        import ctypes
+        u32 = ctypes.windll.user32
+        prev = False
+        while True:
+            time.sleep(_RCLICK_POLL_S)
+            down = bool(u32.GetAsyncKeyState(0x02) & 0x8000)   # VK_RBUTTON
+            if down and not prev:
+                _last_rclick = time.monotonic()
+            prev = down
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _rbutton_down_now() -> bool:
+    try:
+        import ctypes
+        return bool(ctypes.windll.user32.GetAsyncKeyState(0x02) & 0x8000)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _is_paste_gesture() -> bool:
+    """这次读剪贴板是不是"真粘贴"(不是右键菜单的读)。"""
+    return (time.monotonic() - _last_rclick) > _RCLICK_WINDOW_S \
+        and not _rbutton_down_now()
+
+
+def _mark_paste() -> None:
+    """确认是真粘贴 → 允许进度浮窗显示。"""
+    with _PROGRESS_LOCK:
+        _PROGRESS["show"] = True
+        _PROGRESS["ts"] = time.time()
+
+
 def register_lazy_batch(batch_dir: str, paths: list, fid: str,
                         peer: str | None, manifest: list) -> None:
     """登记一批"只有清单、文件还没到"的暂存(等粘贴时拉)。"""
+    _start_rclick_watcher()
+    with _PROGRESS_LOCK:
+        _PROGRESS["show"] = False       # 新一轮: 先别显示浮窗(等真粘贴)
     with _PENDING_LOCK:
         _PENDING[batch_dir] = {"paths": list(paths), "rendered": False,
                                "lazy": True, "fid": fid, "peer": peer,
@@ -407,7 +471,8 @@ def register_lazy_batch(batch_dir: str, paths: list, fid: str,
 
 _PROGRESS_LOCK = threading.Lock()
 _PROGRESS: dict = {"active": False, "name": "", "done": 0, "total": 0,
-                   "speed": 0.0, "state": "", "error": "", "ts": 0.0}
+                   "speed": 0.0, "state": "", "error": "", "ts": 0.0,
+                   "show": False}
 
 
 def transfer_progress() -> dict:
@@ -449,6 +514,9 @@ def _on_files_prepare(paths: list) -> bool:
       * 还没拉 → 起后台线程去拉(进度浮窗显示), 本次返回 False → 拿到 NULL,
         不卡桌面; 拉完后再粘贴/再右键 → fetched → 立刻成功。
     """
+    paste = _is_paste_gesture()
+    if paste:
+        _mark_paste()                    # 真粘贴 → 允许显示进度浮窗
     for batch_dir, st in _find_by_paths(paths):
         if not st.get("lazy") or st.get("fetched"):
             continue

@@ -136,3 +136,45 @@ def test_outgoing_registry_bounded():
     assert len(ct._OUTGOING) <= ct._OUTGOING_MAX
     assert ct.lookup_outgoing("fid0") is None, "最老的该被挤掉"
     assert ct.lookup_outgoing(f"fid{ct._OUTGOING_MAX + 4}") is not None
+
+
+def test_is_paste_gesture_window(monkeypatch):
+    """0.5.19: 右键后 0.8s 内的读剪贴板 = 菜单读, 不算粘贴。"""
+    monkeypatch.setattr(ct, "_rbutton_down_now", lambda: False)
+    ct._last_rclick = time.monotonic()
+    assert ct._is_paste_gesture() is False
+    ct._last_rclick = 0.0
+    assert ct._is_paste_gesture() is True
+
+
+def test_window_shows_only_on_real_paste(tmp_path, monkeypatch):
+    """0.5.19: 只有真粘贴(Ctrl+V / 点粘贴)才允许显示浮窗;
+    右键菜单读剪贴板(不点粘贴)时 show 必须还是 False。"""
+    src = tmp_path / "big.bin"
+    src.write_bytes(b"A" * 4096)
+    entries, _total, _ = ct.collect_sources([str(src)])
+    fid = "fidshow"
+    ct.register_outgoing(fid, entries)
+    manifest = cb.pack_file_manifest(entries, fid=fid)
+    blob = cb.marshall({cb.FMT_FILES: manifest})
+    inbox, got = _start_inbox(tmp_path)
+    monkeypatch.setattr(ct, "_PEER_HOST", "127.0.0.1")
+    monkeypatch.setattr(ct, "CLIPBOARD_PORT", inbox.port)
+    try:
+        ok, _sent, msg = ct.push_clipboard("127.0.0.1", inbox.port, blob,
+                                           timeout=5)
+        assert ok, msg
+        assert ct.transfer_progress()["show"] is False, "刚收到清单不该显示浮窗"
+        paths = cb.unpack_paths(got[-1][cb.FMT_FILES])
+        # 右键菜单读 → 不算粘贴
+        monkeypatch.setattr(ct, "_is_paste_gesture", lambda: False)
+        ct._on_files_prepare(paths)
+        assert ct.transfer_progress()["show"] is False, "右键菜单读不该显示浮窗"
+        # 真粘贴 → 允许显示
+        monkeypatch.setattr(ct, "_is_paste_gesture", lambda: True)
+        ct._on_files_prepare(paths)
+        assert ct.transfer_progress()["show"] is True
+    finally:
+        inbox.stop()
+        _clear_pending()
+        monkeypatch.undo()
