@@ -1234,6 +1234,7 @@ class Agent:
                 inj.move_relative(ev.a, ev.b)
                 if diag_before is not None:
                     self._diag_log_inject(ev, diag_before)
+                self._soft_edge(ev.a, ev.b)
             elif ev.type == EV_MOUSE_BUTTON:
                 down = bool(ev.flags & MB_DOWN)
                 inj.button(ev.code, down)
@@ -1403,6 +1404,28 @@ class Agent:
             return False
         # 方向正确, 再看是否确实贴在那条边上
         return self._return_edge.update(x, y)
+
+    def _soft_edge(self, dx: int, dy: int) -> None:
+        """软边(0.5.5): 光标被系统钳在显示器边界、切向进了「没有相邻屏」
+        的区段时, 把它滑进相邻屏(切向夹进相邻屏范围)。
+
+        副机双屏实测: 1920x1080 @(0,0) + 2560x1600 @(1920,-290)。2K 屏
+        顶部 290px / 底部 230px 左侧没有屏, Windows 把光标钳在 x=1920
+        —— 用户报「2K 屏靠上/靠下回不去主屏」。每注入完一条位移后检查
+        一次: 若光标正贴在某显示器边界且切向超出相邻屏范围, 就把 y 夹
+        进相邻屏再落到贴边内侧(见 input.soft_edge_target)。
+        """
+        try:
+            from .input import soft_edge_target
+            x, y = get_cursor_pos()
+            t = soft_edge_target(x, y, dx, dy)
+            if t is not None:
+                InputInjector.move_absolute(t[0], t[1])
+                self.stats["soft_edges"] = self.stats.get("soft_edges", 0) + 1
+                print(f"[agent] 软边 -> ({t[0]},{t[1]}) "
+                      f"(原 ({x},{y}) dx={dx} dy={dy})", flush=True)
+        except Exception:  # noqa: BLE001
+            pass
 
     # -- 输入回传 ------------------------------------------------------
 

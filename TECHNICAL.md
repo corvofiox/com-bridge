@@ -253,6 +253,11 @@ python -m com_bridge.loopback_test --seconds 12 --tone-hz 440
     * 修法(0.5.4): `position_fraction` 的分母取**光标所在那块显示器**的切向长度; `fraction_to_pixel` 用**贴边显示器**(`_edge_monitors(side, ms)`: 贴包围盒 left/right/top/bottom 的那些屏)的切向长度还原; 同一侧边有多块屏共占时按切向长度加权分摊 [0,1]。两函数都加可选 `monitors=` 参数(单测注入假布局用; 不传时用 `enumerate_monitors()`，取不到退回 `virtual_desktop()`)。
     * 回归锁: `tests/test_edge_span_mapping.py` — 用副机真机布局验证: left 边 y=0/1079 → f≈0/≈1; 副机 y ↔ 主机 y 1:1 往返; 去程落点全在左屏内(0..1079); right 边落在右屏; 上下叠放双屏按长度加权; 源码守卫(两个映射函数里不得出现 `virtual_desktop()`)。
 
+49. **软边: 双屏垂直不重叠区段也能跨屏(0.5.5, 2026-12-16 用户报「2K 屏靠上/靠下回不去主屏」)**。
+    * 先做了 A/B: 0.5.3 同样回不去 —— 不是回归。真机几何: 1920x1080@(0,0) + 2560x1600@(1920,-290), 垂直重叠只 y∈[0,1079]; 2K 屏顶部 290px / 底部 230px 左侧没屏, Windows 把光标钳在 x=1920 (SetCursorPos 与 SendInput ABSOLUTE 实测都钳; 诊断日志 `[agent][edge] toward 光标=(1920,1183) dx=-1` 反复卡住)。
+    * 修法: 新增纯函数 `input.soft_edge_target(x,y,dx,dy)` (可传 monitors 供单测) + agent `_on_input_event` 在 `inj.move_relative` 之后调 `_soft_edge(ev.a, ev.b)`: 光标贴某显示器边界且仍朝外推、切向超出相邻屏范围 → 把切向夹进相邻屏并落到贴边内侧(ENTRY_JUMP_ZONE_PX)。副机实测期望: 2K 屏顶部 y<0 → (1907,0), 底部 y>1079 → (1907,1079); 中间重叠带 / 主屏→2K 方向 / 单屏一律不干预; 计数 `soft_edges`。
+    * 回归锁: `tests/test_soft_edge.py` (顶/底/中/倒向/单屏/竖向 + agent 接线与统计)。
+
 
 ### 开机自启(静默, 不需要管理员)
 

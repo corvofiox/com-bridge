@@ -815,6 +815,63 @@ def fraction_to_pixel(f: float, side: str,
     return max(m.left, min(m.right - 1, x)), m.bottom - 1 - ENTRY_JUMP_ZONE_PX
 
 
+def soft_edge_target(x: int, y: int, dx: int, dy: int,
+                     monitors: list[ScreenRect] | None = None
+                     ) -> tuple[int, int] | None:
+    """软边: 光标被系统钳在某显示器的边界上、仍朝屏外推时, 若那个方向
+    有相邻显示器但**切向不重叠**(Windows 不允许跨屏), 返回一个可落进
+    相邻屏的坐标 —— 把切向夹进相邻屏范围、落到贴边内侧。
+
+    背景(副机实测 1920x1080 @(0,0) + 2560x1600 @(1920,-290)):
+      两块屏垂直重叠只 y∈[0,1079]; 2K 屏顶部 290px / 底部 230px 的左侧
+      没有屏, Windows 把光标钳在 x=1920 —— 用户报「2K 屏靠上/靠下
+      回不去主屏」。这里把 y 夹进主屏范围 (顶→0, 底→1079) 滑过去。
+    返回 None 表示不需要软边(正常由系统处理或没有相邻屏)。
+    """
+    ms = monitors if monitors is not None else _monitors_or_virtual()
+    m = None
+    for r in ms:
+        if r.left <= x < r.right and r.top <= y < r.bottom:
+            m = r
+            break
+    if m is None:
+        return None
+    tol = 2
+    if dx < 0 and x <= m.left + tol:
+        nbrs = [r for r in ms if r.right == m.left]
+        horiz = True
+    elif dx > 0 and x >= m.right - 1 - tol:
+        nbrs = [r for r in ms if r.left == m.right]
+        horiz = True
+    elif dy < 0 and y <= m.top + tol:
+        nbrs = [r for r in ms if r.bottom == m.top]
+        horiz = False
+    elif dy > 0 and y >= m.bottom - 1 - tol:
+        nbrs = [r for r in ms if r.top == m.bottom]
+        horiz = False
+    else:
+        return None
+    if not nbrs:
+        return None
+    # 切向位置已落在某个相邻屏范围内 -> 系统本来就能跨, 不要干预
+    if horiz:
+        if any(r.top <= y < r.bottom for r in nbrs):
+            return None
+        n = min(nbrs, key=lambda r: min(abs(y - r.top),
+                                       abs(y - (r.bottom - 1))))
+        ty = min(max(y, n.top), n.bottom - 1)
+        tx = (n.right - 1 - ENTRY_JUMP_ZONE_PX) if dx < 0 else \
+            (n.left + ENTRY_JUMP_ZONE_PX)
+        return tx, ty
+    if any(r.left <= x < r.right for r in nbrs):
+        return None
+    n = min(nbrs, key=lambda r: min(abs(x - r.left), abs(x - (r.right - 1))))
+    tx = min(max(x, n.left), n.right - 1)
+    ty = (n.bottom - 1 - ENTRY_JUMP_ZONE_PX) if dy < 0 else \
+        (n.top + ENTRY_JUMP_ZONE_PX)
+    return tx, ty
+
+
 def get_cursor_pos() -> tuple[int, int]:
     pt = wintypes.POINT()
     user32.GetCursorPos(byref(pt))
