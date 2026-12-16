@@ -269,6 +269,11 @@ python -m com_bridge.loopback_test --seconds 12 --tone-hz 440
     * 修法: `Server._on_return_event` 的 EV_MOUSE_RETURN 分支记下定位点 `_ret_place` + 时刻; 新的 `Server._apply_return_move(dx, dy)` 在紧随(< 0.25s)时以 `_ret_place + (dx,dy)`(夹虚拟桌面)绝对注入并累加基准, **完全不读光标本**; 过期/无基准退回 `move_relative`。
     * 回归锁: `tests/test_return_move_base.py` (基准不读回 + 累加/夹边 + 过期退回)。
 
+52. **回程落点「问题依然存在」的二次核对(0.5.8, 2026-12-16)**。
+    * 0.5.7 上线后用户反馈问题仍在。16 次回程日志里 agent f 与 host py 全部一一对应(1:1, 无丢包), `基准定位` 也都算对 —— 但没有「实际光标在哪」的读数, 无法区分: (a) move_absolute 注入本身没生效; (b) 落地后被别的东西(物理鼠标/hider 抖动等)挪走。
+    * 埋点: 定位后起守护线程, +60ms / +260ms 各读一次光标, 打 `回程落点核对 期望=.. +60ms=.. +260ms=.. OK/!! 偏差` (偏差=与期望差 > 40px)。
+    * 回归锁: `tests/test_return_diag_log.py::test_server_spawns_return_verify_after_placement`。
+
 
 ### 开机自启(静默, 不需要管理员)
 

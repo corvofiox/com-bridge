@@ -24,3 +24,11 @@ def test_server_logs_post_return_move():
     src = inspect.getsource(server_mod.Server._apply_return_move)
     assert "回程位移" in src
     assert "dx={dx} dy={dy}" in src
+
+
+def test_server_spawns_return_verify_after_placement():
+    """0.5.8: 回程定位后起一个延迟核对(+60ms/+260ms 读光标)。"""
+    src = inspect.getsource(server_mod.Server._on_return_event)
+    assert "_spawn_return_verify(px, py)" in src
+    v = inspect.getsource(server_mod.Server._spawn_return_verify)
+    assert "+60ms" in v and "+260ms" in v

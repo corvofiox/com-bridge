@@ -34,6 +34,7 @@ def _make_server():
     s.side = "right"
     s._ret_place = None
     s._ret_place_ts = 0.0
+    s._spawn_return_verify = lambda ex, ey: None   # 0.5.8 诊断线程不在单测里跑
     return s
 
 

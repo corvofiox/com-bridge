@@ -2236,6 +2236,7 @@ class Server:
                 self._ret_place_ts = time.monotonic()
                 print(f"[server] 回程定位 -> ({px},{py}) "
                       f"[边={self.side}, f={f:.3f}]", flush=True)
+                self._spawn_return_verify(px, py)
             elif ev.type == EV_MOUSE_MOVE_REL:
                 self._apply_return_move(ev.a, ev.b)
             elif ev.type == EV_MOUSE_BUTTON:
@@ -2248,6 +2249,26 @@ class Server:
             self.stats["events_injected"] += 1
         except OSError:
             pass
+
+    def _spawn_return_verify(self, ex: int, ey: int) -> None:
+        """0.5.8 诊断: 回程定位后延迟读光标, 核对落点到底有没有生效。
+
+        ★ 0.5.7 修掉了「紧随的 move_relative 用 stale 读回把光标拽回入口」
+          那条路, 但用户反馈问题仍在。这里在定位后 +60ms / +260ms 各读一次
+          光标并打日志: 若 +60ms 就离期望值 (>40px) -> 是 move_absolute 注入
+          本身没生效; 若 +60ms 对而 +260ms 偏 -> 是其后又被什么挪走。
+        """
+        def _run():
+            time.sleep(0.06)
+            g1 = get_cursor_pos()
+            time.sleep(0.2)
+            g2 = get_cursor_pos()
+            bad = abs(g1[0] - ex) > 40 or abs(g1[1] - ey) > 40
+            print(f"[server] 回程落点核对 期望=({ex},{ey}) "
+                  f"+60ms={g1} +260ms={g2} "
+                  f"{'!! 偏差' if bad else 'OK'}", flush=True)
+        threading.Thread(target=_run, daemon=True,
+                         name="ReturnVerify").start()
 
     def _apply_return_move(self, dx: int, dy: int) -> None:
         """回程绝对定位后紧跟的那条相对位移(0.5.7)。
