@@ -2219,7 +2219,8 @@ class Server:
             #   否则回程后用户的点击/按键还在被钩子吞掉, 表现为"鼠标回来了
             #   但点不动、打不了字"。
             self._release_control()
-            print("[server] 收到回程信号 -> 控制权交回本机", flush=True)
+            print(f"[server] 收到回程信号 -> 控制权交回本机 "
+                  f"(回程前光标={get_cursor_pos()})", flush=True)
 
         inj = InputInjector
         try:
@@ -2251,21 +2252,26 @@ class Server:
             pass
 
     def _spawn_return_verify(self, ex: int, ey: int) -> None:
-        """0.5.8 诊断: 回程定位后延迟读光标, 核对落点到底有没有生效。
+        """0.5.9 诊断: 回程定位后**忙等精确采样**光标, 追踪落点何时(没)生效。
 
-        ★ 0.5.7 修掉了「紧随的 move_relative 用 stale 读回把光标拽回入口」
-          那条路, 但用户反馈问题仍在。这里在定位后 +60ms / +260ms 各读一次
-          光标并打日志: 若 +60ms 就离期望值 (>40px) -> 是 move_absolute 注入
-          本身没生效; 若 +60ms 对而 +260ms 偏 -> 是其后又被什么挪走。
+        0.5.8 的 +60ms/+260ms 两次采样证明: 慢速回程没问题, 快速回程时
+        光标几乎停在**进入点**高度 —— 但 60ms 内手掌余速也能把光标带很远,
+        分不清「注入没生效」还是「生效了又被手带飞」。这里把采样加密到
+        +3/+10/+30/+100/+300ms(忙等, 不受系统 15ms 定时粒度影响):
+        若 +3ms 就已偏 -> 注入(或紧随的基准定位)当场被覆盖; 若 +3ms 对
+        而后偏 -> 是落点之后被物理移动带走的。
         """
         def _run():
-            time.sleep(0.06)
-            g1 = get_cursor_pos()
-            time.sleep(0.2)
-            g2 = get_cursor_pos()
-            bad = abs(g1[0] - ex) > 40 or abs(g1[1] - ey) > 40
+            t0 = time.perf_counter()
+            samples = []
+            for at in (0.003, 0.010, 0.030, 0.100, 0.300):
+                while time.perf_counter() - t0 < at:
+                    time.sleep(0.0005)
+                samples.append(get_cursor_pos())
+            bad = abs(samples[0][0] - ex) > 40 or abs(samples[0][1] - ey) > 40
             print(f"[server] 回程落点核对 期望=({ex},{ey}) "
-                  f"+60ms={g1} +260ms={g2} "
+                  f"+3={samples[0]} +10={samples[1]} +30={samples[2]} "
+                  f"+100={samples[3]} +300={samples[4]} "
                   f"{'!! 偏差' if bad else 'OK'}", flush=True)
         threading.Thread(target=_run, daemon=True,
                          name="ReturnVerify").start()
