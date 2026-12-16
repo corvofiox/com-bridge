@@ -263,3 +263,16 @@ class EnvelopeRateEstimator:
             self._cache = med
             self._dirty = False
             return med
+
+
+def level_trim_update(trim: float, e_prev: float, e: float, dt: float,
+                      kp: float = 1e-3, ki: float = 3e-5,
+                      limit: float = 3e-3) -> float:
+    """慢速水位微调(PI, 速度式). 返回新的 `trim`(乘到 ratio 上的分数偏移).
+
+    旧控制器振荡的根源是"水位一偏就用大权限(i%-级)+硬切"快速回拉;
+    这里只修**长期残差**: 权限 ±0.3%(≈±5 音分), 闭环时间常数几十秒。
+    e = (level - target)/target, 已截断到 ±0.5。
+    """
+    trim = trim + ki * e * dt + kp * (e - e_prev)
+    return max(-limit, min(limit, trim))

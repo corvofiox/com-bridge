@@ -244,6 +244,8 @@ python -m com_bridge.loopback_test --seconds 12 --tone-hz 440
     * ★★ 0.5.1 真机又暴露两点(0.5.2 修): ① **设备速率用全窗 OLS 斜率会被短停顿拉低**(设备位置只在真正播放时前进; 欠载/起初未供数时"停走" → 观测速率偏低): 实测窗口里一个 ~0.3s 的停走 → D 估 47940(−0.12%) → ratio 偏高 → 消费更快 → 水位更低 → 更多欠载 → 正反馈, 水位从 190→0 塌下去(日志 ratio 1.0001→1.0025→1.0013、欠载 58→1141、见底 9). 修 = `EnvelopeRateEstimator`: 4s 分桶 Δcount/Δt, 取近 12 桶(48s)的**中位数** —— 停顿只污染少数桶; 另实测(`probe_audioclock2.py`) IAudioClock 本身很准(15s OLS: 47999.88 fps vs 实写 48000.23, 误差 0.0007%)。
     * ★★ 0.5.1 攒回触发也太脆: 水位在阈值(18ms)附近抖动(8~16ms 跨阈值)→ `_low_since` 被反复清零 → 永远不触发(日志有首轮触发, 之后水位再次跌到 0 却不触发). 修 = 滞回: 低于 0.35×目标 开始计时, **只有回升超过 0.6×目标才清零**; 累计 0.35s 触发。
     * 回归锁(0.5.2 追加): `tests/test_audio_sync_v2.py` 第 5 节 — EnvelopeRateEstimator(带停顿时恢复真实速率/桶不足返回 None/大断档)、`_render_loop` 用 EnvelopeRateEstimator。
+    * ★★ 0.5.2 真机复查(0.5.3 修): ① 攒回只在**水位低**时才动, 但扰动后水位常停在 30~47ms(既不触发攒回也不回目标) → 加**慢速水位微调** `level_trim_update`(PI 速度式, 权限 ±0.3%≈±5 音分, 时间常数几十秒): `ratio = ratio_target×(1+trim)`, 只收敛长期残差 —— 与旧控制器(P 0.8%+积分 1%+硬切)完全不同量级; ② 攒回模式原来要等 `empty_since>0.2s` 才写静音 → 攒回 60ms 在 0.2s 内完成时静音根本没写, 渲染缓冲被撸空 → 退出攒回后 budget 巨大把队列一次吸干 → 0.37s 极限环(日志: 37.025→37.087→37.461→37.523 反复); 修 = 走 `self._refill or ...` 立即写静音; ③ 起播抹平原为 60ms, 首写要把 95ms 渲染缓冲填满 → 队列被抽干(日志: 开始渲染后 1.3s 水位见底); 修 = 抹平目标 = jitter + render_target(≈155ms), 首写后恰好剩 jitter。
+    * 回归锁(0.5.3 追加): `tests/test_audio_sync_v2.py` 第 6 节 — level_trim_update 收敛/限幅、`_render_loop` 用 level_trim_update、攒回立即写静音、起播抹平目标含 render_target。
 
 
 ### 开机自启(静默, 不需要管理员)

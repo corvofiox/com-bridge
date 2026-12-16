@@ -1014,7 +1014,8 @@ class Server:
         #   ② 水位: 带内不动; 超过 1.5×目标才做一次"线性交叉淡化滑窗"
         #      丢弃(≤8ms, 6ms 淡入淡出, 没有采样台阶);
         #   ③ 欠载时沿用原来的 fade/静音逻辑。
-        from .audio_sync import ClockRateEstimator, EnvelopeRateEstimator
+        from .audio_sync import (ClockRateEstimator, EnvelopeRateEstimator,
+                                 level_trim_update)
         self._render_rate = EnvelopeRateEstimator(bucket_s=4.0, buckets=12)
         self._written_total = 0
         ratio = 1.0
@@ -1025,6 +1026,8 @@ class Server:
         self._low_since = None
         self._devpos_last_pos = -1
         self._devpos_last_q = 0
+        self._trim = 0.0          # 慢速水位微调(±0.3%, 见 level_trim_update)
+        self._trim_e = 0.0
         LEVEL_HIGH_FACTOR = 1.5
         LEVEL_FIX_COOLDOWN_S = 0.25
         DROP_MS_MAX = 8.0
@@ -1100,8 +1103,13 @@ class Server:
                         primed = True
                         print(f"[server] 开始渲染(队列 {level_ms:.0f}ms)",
                               flush=True)
-                        if level_ms > self.jitter_ms * 1.5 and peer_buf:
-                            _snap = peer_buf.trim_to(self.jitter_ms,
+                        # 抹平目标 = 抖动缓冲 + 渲染缓冲(起播后第一笔写满
+                        # 渲染缓冲, 队列里应恰好剩 jitter_ms —— 否则首写就把
+                        # 队列抽干, 又要靠攒回/微调重新爬回来)
+                        _ptgt = self.jitter_ms + (
+                            render_target * 1000.0 / self._ren.rate)
+                        if level_ms > _ptgt * 1.15 and peer_buf:
+                            _snap = peer_buf.trim_to(_ptgt,
                                                     max_skip_ms=1000.0)
                             level_ms = peer_buf.buffered_ms()
                             print(f"[server] 起播抹平: 丢弃 {_snap} 帧启动"
@@ -1179,7 +1187,16 @@ class Server:
                         _tgt = max(0.995, min(1.005, _tgt))
                         _step = max(-0.0005, min(0.0005, _tgt - ratio_target))
                         ratio_target += _step
-                        ratio = ratio_target
+                    # 慢速水位微调(PI, ±0.3%): ratio = 时钟比 × (1+trim)。
+                    # 只收敛长期残差(扰动后水位停在 30/47ms 之类), 权限与
+                    # 时间常数都远小于旧控制器, 不会振荡。
+                    _e = max(-0.5, min(0.5,
+                                       (level_ms - self.jitter_ms)
+                                       / max(1e-6, self.jitter_ms)))
+                    self._trim = level_trim_update(
+                        self._trim, self._trim_e, _e, 0.5)
+                    self._trim_e = _e
+                    ratio = ratio_target * (1.0 + self._trim)
                 self.stats["render_ratio"] = round(ratio, 6)
                 self.stats["ratio_ff"] = round(ratio, 6)
                 self.stats["arrival_rate"] = round(arrival, 1)
@@ -1283,7 +1300,7 @@ class Server:
                     getattr(self, "_render_empty_loops", 0) + 1
                 if empty_since is None:
                     empty_since = time.monotonic()
-                elif time.monotonic() - empty_since > 0.2:
+                elif self._refill or time.monotonic() - empty_since > 0.2:
                     # 持续 200ms 无数据(对端真的没声音/断流): 这时才补静音,
                     # 否则 WASAPI 缓冲彻底耗尽会让设备时钟停摆。
                     silent = b"\x00" * (max(0, min(avail,

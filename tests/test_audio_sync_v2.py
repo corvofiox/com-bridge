@@ -376,3 +376,55 @@ def test_render_loop_device_rate_uses_envelope_estimator():
     src = inspect.getsource(Server._render_loop)
     assert "EnvelopeRateEstimator" in src, "设备速率必须用分桶中位数(抗停顿)"
     assert "bucket_s" in src
+
+
+# =====================================================================
+# 6. 慢速水位置零(PI ±0.3%) + 攒回立即补静音 + 起播抹平保留两份缓冲 (0.5.3)
+# =====================================================================
+
+def test_level_trim_pi_converges_from_low_level():
+    """慢速水位微调必须能把 30ms 收敛回 60ms 且不快 (权限/速率受限)。"""
+    from com_bridge.audio_sync import level_trim_update
+    level = 30.0
+    target = 60.0
+    trim = 0.0
+    e_prev = 0.0
+    for _ in range(600):            # 300s, dt=0.5s
+        e = max(-0.5, min(0.5, (level - target) / target))
+        trim = level_trim_update(trim, e_prev, e, 0.5)
+        level += -1000.0 * trim * 0.5     # 速率= -1000*trim ms/s
+        e_prev = e
+        assert -0.003 <= trim <= 0.003
+    assert abs(level - target) < 3.0, f"未收敛, level={level:.1f}"
+
+
+def test_level_trim_is_bounded():
+    from com_bridge.audio_sync import level_trim_update
+    t = 0.0
+    for _ in range(10000):
+        t = level_trim_update(t, -0.5, -0.5, 0.5)
+    assert t == -0.003
+    for _ in range(10000):
+        t = level_trim_update(t, 0.5, 0.5, 0.5)
+    assert t == 0.003
+
+
+def test_render_loop_has_slow_level_trim():
+    src = inspect.getsource(Server._render_loop)
+    assert "level_trim_update" in src
+    assert "self._trim" in src
+
+
+def test_refill_writes_silence_immediately():
+    """攒回模式必须马上写静音维持设备 —— 否则 0.2s 内渲染缓冲被撸空,
+    退出攒回时 budget 巨大把队列一次吸干 -> 0.37s 极限环(0.5.2 实测)."""
+    src = inspect.getsource(Server._render_loop)
+    assert "self._refill or time.monotonic() - empty_since > 0.2" in src
+
+
+def test_prime_trim_target_keeps_jitter_plus_render_buffer():
+    """起播抹平后队列要留 jitter + render_target(首写填满渲染缓冲后
+    队列里恰好剩 jitter_ms) —— 否则首写就抽干队列."""
+    src = inspect.getsource(Server._render_loop)
+    assert "_ptgt" in src
+    assert "render_target * 1000.0 / self._ren.rate" in src
