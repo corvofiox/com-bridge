@@ -14,8 +14,9 @@
      用户主动点了"停止"再退出, 下次**不该**自作主张连上
 
 ## 存放位置
-`%LOCALAPPDATA%\\ComBridge\\config.json`。
-选 LOCALAPPDATA 而非程序目录: 安装到 Program Files 时程序目录不可写。
+`<数据目录>\\config.json` —— 见 `paths.py`: 打包 exe 放程序旁边的
+`data\\`（2026-12-17 起，用户要求数据不占 C 盘）；开发态/不可写时回退
+`%LOCALAPPDATA%\\ComBridge`。
 """
 from __future__ import annotations
 
@@ -48,8 +49,9 @@ _DEFAULTS = {
 
 
 def config_path() -> str:
-    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    d = os.path.join(base, "ComBridge")
+    # 数据目录: 打包 exe → <exe 目录>\data(见 paths.data_dir); 开发态/回退 → %LOCALAPPDATA%
+    from .paths import data_dir
+    d = data_dir()
     os.makedirs(d, exist_ok=True)
     return os.path.join(d, "config.json")
 
@@ -58,6 +60,8 @@ def load() -> dict:
     """读取配置; 任何异常都退回默认值(配置坏掉不该阻止程序启动)。"""
     cfg = dict(_DEFAULTS)
     try:
+        from .paths import migrate_from_legacy
+        migrate_from_legacy()   # 首次切到 <exe>\data 时, 把旧 config 抄过来
         path = config_path()
         if not os.path.exists(path):
             return cfg

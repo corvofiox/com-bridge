@@ -309,6 +309,17 @@ python -m com_bridge.loopback_test --seconds 12 --tone-hz 440
     * 待查: 为何 0.5 之后才"常驻"(fader 的 1e-3 阈值从 6a95eda 就存在) —— 0.5 重做后送进 fader 的块更碎
       (旧设计 ratio 摆动时会攒出大块, 块 RMS 被平均掉), 误判率显著升高; 未最终证实。
 
+58. **0.5.14: 数据目录搬到程序所在目录 `<exe>\data`(2026-12-17, 用户要求)**。
+    * 背景: 互传落盘(received)、config、logs 原来都在 `%LOCALAPPDATA%\ComBridge`(C 盘, 副机攒了 ~10GB)。
+      用户要求"改成程序所在目录下, 单开一个数据目录"。
+    * 新增 `com_bridge/paths.py`: `data_dir()` —— 打包 exe(sys.frozen) → `<exe 目录>\data`(可写才用,
+      不可写回退 `%LOCALAPPDATA%\ComBridge`); 开发态(未打包) → `%LOCALAPPDATA%\ComBridge`(单测不变);
+      `COM_BRIDGE_DATA_DIR` 环境变量可覆盖。
+    * config.config_path / gui_log._log_dir / clip_transfer.default_recv_root / diag flags 全部改为从
+      `data_dir()` 派生 → 打包后即 `<exe>\data\{config.json, logs, received, diag_*.flag}`。
+    * 首次切换自动迁移: `config.load()` → `paths.migrate_from_legacy()` (新 data 没 config 而旧位置有 → 抄一份)。
+    * 回归锁: `tests/test_paths_data_dir.py`(6 项)。
+
 
 ### 开机自启(静默, 不需要管理员)
 

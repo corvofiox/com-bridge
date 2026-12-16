@@ -24,6 +24,7 @@ from .audio import (
     LoopbackRenderer,
 )
 from .clock import disable_high_res_timer, enable_high_res_timer, now_us
+from .paths import data_dir
 from .input import (
     EdgeDetector,
     InputInjector,
@@ -175,12 +176,10 @@ class Server:
     KBD_VERIFY_TTL_S = 1.0
 
     # 边界现场取证开关(与 Agent 同一套): 环境变量 COM_BRIDGE_DIAG_EDGE=1
-    # 或存在标记文件 %LOCALAPPDATA%\ComBridge\diag_edge.flag。改完重启生效。
+    # 或存在标记文件 <数据目录>\diag_edge.flag。改完重启生效。
     # 只为排"边缘附近指针不动"这类手感问题服务, 平时零开销。
     DIAG_EDGE = (bool(os.environ.get("COM_BRIDGE_DIAG_EDGE"))
-                 or os.path.exists(os.path.join(
-                     os.environ.get("LOCALAPPDATA") or "", "ComBridge",
-                     "diag_edge.flag")))
+                 or os.path.exists(os.path.join(data_dir(), "diag_edge.flag")))
     DIAG_MAX_LINES = 20000
 
     # ★ 全屏程序(游戏/播放器/远程桌面)在前台时**禁止穿越**(2026-10-22 用户要求):

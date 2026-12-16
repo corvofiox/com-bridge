@@ -211,8 +211,9 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes | None:
 # --- 接收目录 ---------------------------------------------------------
 
 def default_recv_root() -> str:
-    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    return os.path.join(base, "ComBridge", "received")
+    # 互传落盘目录跟着数据目录走: 打包 exe → <exe 目录>\data\received (不再占 C 盘)
+    from .paths import data_dir
+    return os.path.join(data_dir(), "received")
 
 
 def _prune_batches(root: str, keep: int = KEEP_BATCHES) -> None:

@@ -13,7 +13,8 @@
   * `install()` 用 `os.dup2` 把 fd 1/2 重定向到日志文件 —— 这是唯一
     对**所有**已存在的 print/异常处理都生效的办法(改 sys.stdout 只对
     之后新建的对象生效, 且不覆盖 C 层缓冲)。
-  * 日志写到 `%LOCALAPPDATA%\\ComBridge\\logs\\com-bridge-gui.log`,
+  * 日志写到 `<数据目录>\\logs\\com-bridge-gui.log`(数据目录见 paths.py:
+    打包 exe 在 <exe 目录>\\data, 开发态/回退在 %LOCALAPPDATA%\\ComBridge),
     每次启动追加一段带时间戳的分隔行, 超过 2MB 自动轮转(改名 .old)。
   * 线程安全: os.dup2 是原子操作; print 自带行缓冲即可, 不额外加锁
     (诊断日志允许偶发交错, 不允许丢)。
@@ -44,8 +45,9 @@ _live_path: "str | None" = None
 
 
 def _log_dir() -> str:
-    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    d = os.path.join(base, "ComBridge", "logs")
+    # 数据目录同 paths.data_dir()(打包 exe: <exe 目录>\data; 开发态: %LOCALAPPDATA%\ComBridge)
+    from .paths import data_dir
+    d = os.path.join(data_dir(), "logs")
     os.makedirs(d, exist_ok=True)
     return d
 

@@ -17,6 +17,7 @@ import threading
 import time
 
 from .audio import LoopbackCapture
+from .paths import data_dir
 from .clock import disable_high_res_timer, enable_high_res_timer, now_us
 from .input import (InputInjector, enumerate_monitors, get_cursor_pos,
                     position_fraction, return_edge_side)
@@ -156,19 +157,17 @@ class Agent:
     # 逐事件诊断开关(现场取证用, 平时零开销)。
     # 打开方式(任选其一, 改完重启程序生效):
     #   * 环境变量 COM_BRIDGE_DIAG_EDGE=1
-    #   * 存在标记文件 %LOCALAPPDATA%\ComBridge\diag_edge.flag
+    #   * 存在标记文件 <数据目录>\diag_edge.flag
     # ★ 为什么还要文件开关: 副机的程序是**计划任务/开机自启**拉起来的,
     #   远程改环境变量很不方便, 而"建个文件"一句命令就能切换。
     DIAG_EDGE = (bool(os.environ.get("COM_BRIDGE_DIAG_EDGE"))
-                 or os.path.exists(os.path.join(
-                     os.environ.get("LOCALAPPDATA") or "", "ComBridge",
-                     "diag_edge.flag")))
+                 or os.path.exists(os.path.join(data_dir(), "diag_edge.flag")))
     DIAG_MAX_LINES = 50000
 
     # ★ 管线延迟报告(每 5 秒一行, 回答"到底是网络慢、注入慢, 还是我们在排队"):
     #   打开方式(任选其一, 重启生效):
     #     * 环境变量 COM_BRIDGE_DIAG_LAT=1
-    #     * 存在标记文件 %LOCALAPPDATA%\ComBridge\diag_lat.flag
+    #     * 存在标记文件 <数据目录>\diag_lat.flag
     #   为什么需要它: "副机某块屏移动迟滞"这种主观描述无法定位 —— 必须看到
     #   (接收速率, 批深/合并数, 单批注入耗时, 光标所在屏) 四个量才能判断
     #   是"系统/驱动注入慢"还是"我们在排队"。见 transport.coalesce_moves。
@@ -196,9 +195,7 @@ class Agent:
         return max(0.2, interval - max(0.0, float(elapsed_s)))
 
     DIAG_LAT = (bool(os.environ.get("COM_BRIDGE_DIAG_LAT"))
-                or os.path.exists(os.path.join(
-                    os.environ.get("LOCALAPPDATA") or "", "ComBridge",
-                    "diag_lat.flag")))
+                or os.path.exists(os.path.join(data_dir(), "diag_lat.flag")))
 
     def __init__(self, server_host: str | None = None, name: str = "agent",
                  mute_local: bool = True, discover_timeout_s: float = 3.0,
@@ -576,7 +573,7 @@ class Agent:
                 target=self._lat_report_loop, daemon=True, name="AgentLatDiag")
             self._lat_thread.start()
             print(f"[agent] 管线延迟诊断已开启(5 秒一行); 关闭请删除 "
-                  f"%LOCALAPPDATA%\\ComBridge\\diag_lat.flag 并重启",
+                  f"<数据目录>\\diag_lat.flag 并重启",
                   flush=True)
 
     def _lat_report_loop(self) -> None:
