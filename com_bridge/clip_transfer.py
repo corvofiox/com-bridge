@@ -37,12 +37,15 @@ Deskflow 的剪贴板走它那条 **TCP 客户端流**, 分块参数在
 """
 from __future__ import annotations
 
+import ctypes
 import io
 import os
+import shutil
 import socket
 import struct
 import threading
 import time
+from ctypes import wintypes
 
 from . import clipboard as cb
 from .protocol import CLIPBOARD_PORT
@@ -236,6 +239,123 @@ def _prune_batches(root: str, keep: int = KEEP_BATCHES) -> None:
             pass
 
 
+# --- 落位后清理 received 暂存(2026-12-17 用户要求) ----------------------
+#
+# 用户原话: "剪贴板传输的数据应该在落位后自行删除, 比如我从副机 copy 一个
+# 视频到主机的桌面, 当视频落位桌面后, 就应该清理数据目录的传输残留。"
+#
+# 机制(见 clipboard.py 的「延迟渲染」):
+#   * 接收端把文件写到 received\<批>\ 后, 用**延迟渲染**把 CF_HDROP 放上剪贴板
+#     → 用户一粘贴, Explorer 来取文件列表 → 收到 WM_RENDERFORMAT
+#     → 回调 rendered(paths) → 我们等 Explorer 拷完(文件不再被占用) → 删批次目录
+#   * 剪贴板被别的程序替换/清空(WM_DESTROYCLIPBOARD) → cleared() → 没人再粘了
+#     → 立刻删
+#   * 启动时 _prune_batches(keep=30) 仍是兜底
+#
+# "拷完"怎么判: CreateFileW(独占, share=0) 探测 —— Explorer 拷贝时源文件被它
+# 打开着, 独占打开会失败(ERROR_SHARING_VIOLATION=32); 打得到 = 已不再被占用。
+# 大文件(拷贝要几十秒)能稳定抓到占用; 小文件拷贝太快抓不到 → 过了 grace 就删。
+
+CLEANUP_GRACE_S = 8.0       # 没观察到占用时, 渲染后等多久才删(小文件兜底)
+CLEANUP_POLL_S = 0.5        # 探测间隔
+CLEANUP_TIMEOUT_S = 3600.0  # 一直占用(超大文件)最多等多久, 超时不删
+
+_PENDING_LOCK = threading.Lock()
+_PENDING: dict = {}          # batch_dir -> {"paths": [...], "rendered": bool}
+
+_k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_k32.CreateFileW.restype = ctypes.c_void_p
+_k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                             ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
+                             ctypes.c_void_p]
+_k32.CloseHandle.argtypes = [ctypes.c_void_p]
+_k32.CloseHandle.restype = wintypes.BOOL
+_ERROR_SHARING_VIOLATION = 32
+
+
+def register_pending_batch(batch_dir: str, paths: list) -> None:
+    """登记一批已放上剪贴板的暂存文件(等粘贴落位后清)。"""
+    with _PENDING_LOCK:
+        _PENDING[batch_dir] = {"paths": list(paths), "rendered": False}
+
+
+def _find_by_paths(paths: list) -> list:
+    """按剪贴板里的路径找到对应的待清理批次。"""
+    target = set(paths)
+    with _PENDING_LOCK:
+        return [(bd, dict(st)) for bd, st in _PENDING.items()
+                if set(st["paths"]) == target]
+
+
+def _is_file_busy(path: str) -> bool:
+    """文件正被别的进程打开着吗(Explorer 拷贝中) —— 独占打开测试。"""
+    h = _k32.CreateFileW(path, 0x80000000, 0, None, 3, 0x80, None)
+    if h and h != ctypes.c_void_p(-1).value:
+        _k32.CloseHandle(h)
+        return False
+    return ctypes.get_last_error() == _ERROR_SHARING_VIOLATION
+
+
+def _delete_batch(batch_dir: str) -> None:
+    with _PENDING_LOCK:
+        _PENDING.pop(batch_dir, None)
+    try:
+        shutil.rmtree(batch_dir, ignore_errors=True)
+    except OSError:
+        return
+    try:
+        print(f"[clip] 落位完成, 已清理暂存 {batch_dir}", flush=True)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _cleanup_after_copy(batch_dir: str, paths: list) -> None:
+    """等文件拷完(不再被占用)后删批次目录。"""
+    t0 = time.monotonic()
+    saw_busy = False
+    while time.monotonic() - t0 < CLEANUP_TIMEOUT_S:
+        busy = any(_is_file_busy(p) for p in paths if os.path.exists(p))
+        if busy:
+            saw_busy = True
+        elif saw_busy:
+            break                       # 刚拷完
+        elif time.monotonic() - t0 > CLEANUP_GRACE_S:
+            break                       # 小文件太快没抓到占用 / 只是看了看
+        time.sleep(CLEANUP_POLL_S)
+    else:
+        return                          # 超时仍在占用 → 不删
+    _delete_batch(batch_dir)
+
+
+def _on_files_rendered(paths: list) -> None:
+    """有人粘贴了(延迟渲染被取走) → 等拷完就删这批暂存。"""
+    for batch_dir, st in _find_by_paths(paths):
+        with _PENDING_LOCK:
+            cur = _PENDING.get(batch_dir)
+            if cur is None:
+                continue
+            cur["rendered"] = True
+            bpaths = list(cur["paths"])
+        threading.Thread(target=_cleanup_after_copy,
+                         args=(batch_dir, bpaths), daemon=True,
+                         name="ClipCleanup").start()
+
+
+def _on_files_cleared(paths=None) -> None:
+    """剪贴板被换掉/清空 → 那批文件没人再粘了 → 立刻删。
+
+    只删「被换掉的那批」(按 paths 对号); 已经粘贴过(rendered)的别抢 ——
+    清理线程还在等 Explorer 拷完。
+    """
+    for batch_dir, st in _find_by_paths(paths or []):
+        if st.get("rendered"):
+            continue
+        _delete_batch(batch_dir)
+
+
+cb.set_files_hooks(rendered=_on_files_rendered, cleared=_on_files_cleared)
+
+
 # --- 接收 -------------------------------------------------------------
 
 class ClipInbox(_BoundThread):
@@ -401,6 +521,8 @@ class ClipInbox(_BoundThread):
                     print(f"[clip] 收到 {len(saved)} 个文件"
                           f"({total_written} 字节) -> {batch_dir}",
                           flush=True)
+                    # 先登记(等粘贴落位后清), 再 emit(emit 里会把路径放上剪贴板)
+                    register_pending_batch(batch_dir, saved)
                     self._emit({cb.FMT_FILES: cb.pack_paths(saved)})
             else:
                 send_frame(conn, K_ACK, b"\x00" + (self.last_error or "失败")

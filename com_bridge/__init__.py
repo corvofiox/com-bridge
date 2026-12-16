@@ -49,4 +49,6 @@
 #         低音量音乐块被误判静音→每块边界 5ms 淡入淡出(10s 591 次翻转)
 # 0.5.14: 数据目录(互传 received/日志/配置)从 %LOCALAPPDATA% 挪到 <exe 目录>\data
 #         (打包 exe 才生效; 不可写回退 LOCALAPPDATA; 旧 config 自动迁移)
-__version__ = "0.5.14"
+# 0.5.15: 互传文件落位(粘贴)后自动清理 received 暂存 — CF_HDROP 延迟渲染感知粘贴,
+#         等 Explorer 拷完再删; 剪贴板被换掉立刻删
+__version__ = "0.5.15"

@@ -320,6 +320,19 @@ python -m com_bridge.loopback_test --seconds 12 --tone-hz 440
     * 首次切换自动迁移: `config.load()` → `paths.migrate_from_legacy()` (新 data 没 config 而旧位置有 → 抄一份)。
     * 回归锁: `tests/test_paths_data_dir.py`(6 项)。
 
+59. **0.5.15: 互传文件落位(粘贴)后自动清理 `received\` 暂存(2026-12-17, 用户要求)**。
+    * 用户原话: "剪贴板传输的数据应该在落位后自行删除, 比如我从副机 copy 一个视频到主机的桌面,
+      当视频落位桌面后, 就应该清理数据目录的传输残留。"
+    * Windows 没有"粘贴完成"通知; 唯一可靠信号是**剪贴板延迟渲染**:
+      `SetClipboardData(CF_HDROP, NULL)` + 剪贴板 owner 设成我们的隐藏消息窗口
+      (`clipboard.py`: `_ensure_render_window` / `_render_wndproc`) → Explorer 粘贴时
+      `GetClipboardData(CF_HDROP)` → 系统发 `WM_RENDERFORMAT` → 交出真 HDROP + 回调 `rendered(paths)`。
+    * 清理(clip_transfer.py): `rendered` → 等"文件不再被占用"(CreateFileW 独占探测;
+      Explorer 拷贝中 → ERROR_SHARING_VIOLATION=32 → 继续等) → 删批次目录; 小文件太快抓不到
+      占用 → 8 s grace 后删; `WM_DESTROYCLIPBOARD`(剪贴板被换掉) → `cleared` → 立刻删;
+      启动 `_prune_batches(keep=30)` 仍兜底。窗口失败 → 退回立即写入(旧行为)。
+    * 回归锁: `tests/test_clip_cleanup.py`(4 项)。
+
 
 ### 开机自启(静默, 不需要管理员)
 

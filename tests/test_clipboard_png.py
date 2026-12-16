@@ -85,7 +85,7 @@ def test_png_smaller_than_dib_for_realistic_image():
 def test_sample_prefers_png_over_dib(monkeypatch):
     """两者都在时用 PNG(小), 不要再退回 DIB。"""
     png = _png()
-    monkeypatch.setattr(cb, "_open_clipboard", lambda: True)
+    monkeypatch.setattr(cb, "_open_clipboard", lambda hwnd=None: True)
     monkeypatch.setattr(cb, "_close_clipboard", lambda: True)
     monkeypatch.setattr(cb, "_read_png_locked", lambda: png)
     monkeypatch.setattr(cb, "_read_dib_locked",
@@ -99,7 +99,7 @@ def test_sample_prefers_png_over_dib(monkeypatch):
 
 def test_sample_falls_back_to_dib_when_no_png(monkeypatch):
     dib = b"\x28\x00\x00\x00" + b"\x00" * 36 + b"\x00" * 16
-    monkeypatch.setattr(cb, "_open_clipboard", lambda: True)
+    monkeypatch.setattr(cb, "_open_clipboard", lambda hwnd=None: True)
     monkeypatch.setattr(cb, "_close_clipboard", lambda: True)
     monkeypatch.setattr(cb, "_read_png_locked", lambda: b"")
     monkeypatch.setattr(cb, "_read_dib_locked", lambda: dib)
@@ -124,7 +124,7 @@ def test_apply_writes_png_format_and_dib(monkeypatch):
             written[fmt] = h
             return 1
 
-    monkeypatch.setattr(cb, "_open_clipboard", lambda: True)
+    monkeypatch.setattr(cb, "_open_clipboard", lambda hwnd=None: True)
     monkeypatch.setattr(cb, "_close_clipboard", lambda: True)
     monkeypatch.setattr(cb, "_alloc_global", lambda data: ("handle", data))
     monkeypatch.setattr(cb, "ownership_format", lambda: 0)

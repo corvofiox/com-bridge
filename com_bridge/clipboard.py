@@ -38,6 +38,7 @@ from __future__ import annotations
 import ctypes
 import json
 import struct
+import threading
 import time
 from ctypes import wintypes
 
@@ -123,9 +124,11 @@ def sequence_number() -> int:
         return 0
 
 
-def _open_clipboard() -> bool:
+def _open_clipboard(hwnd=None) -> bool:
+    # hwnd 传我们的隐藏窗口 → EmptyClipboard 后它成为 owner → 延迟渲染时能收到
+    # WM_RENDERFORMAT(见文件末尾的「延迟渲染」一节); 其余场景照旧传 None。
     for _ in range(_OPEN_RETRIES):
-        if user32.OpenClipboard(None):
+        if user32.OpenClipboard(hwnd):
             return True
         time.sleep(_OPEN_SLEEP)
     return False
@@ -451,9 +454,12 @@ def apply(payload: dict[str, bytes], timeout_s: float = 0.0) -> bool:
     """
     if not payload:
         return False
+    # 文件(CF_HDROP)走延迟渲染 —— 剪贴板 owner 必须是我们的隐藏窗口,
+    # 这样别人来取文件列表(粘贴)时系统才会给窗口发 WM_RENDERFORMAT。
+    owner = _ensure_render_window() if payload.get(FMT_FILES) else None
     deadline = time.monotonic() + max(0.0, timeout_s)
     while True:
-        if _open_clipboard():
+        if _open_clipboard(owner):
             break
         if time.monotonic() >= deadline:
             return False
@@ -516,7 +522,7 @@ def apply(payload: dict[str, bytes], timeout_s: float = 0.0) -> bool:
         if files:
             try:
                 paths = unpack_paths(files)
-                if paths and _set_hdrop_locked(paths):
+                if paths and _set_hdrop_deferred_locked(paths):
                     wrote = True
             except Exception:  # noqa: BLE001
                 pass
@@ -570,6 +576,189 @@ def _set_hdrop_locked(paths: list[str]) -> bool:
         return bool(user32.SetClipboardData(CF_HDROP, h))
     except Exception:  # noqa: BLE001
         return False
+
+
+# --- 延迟渲染(CF_HDROP): 感知"有人粘贴" -----------------------------------
+#
+# 2026-12-17 用户要求: 互传文件落位后要清理 received 的暂存残留。
+# Windows 不会通知"用户粘贴了"; 唯一可靠的信号是**延迟渲染**:
+#   SetClipboardData(CF_HDROP, NULL) 只登记格式, 真数据等别人 GetClipboardData
+#   时由系统给剪贴板 owner 窗口发 WM_RENDERFORMAT —— Explorer 粘贴时恰好会
+#   去取 CF_HDROP, 这次调用就是"用户开始粘贴了"。
+# 收到 WM_RENDERFORMAT → 立即把真正的 HDROP 交出去, 并回调 hook("rendered")。
+# 剪贴板被别的程序占掉(WM_DESTROYCLIPBOARD) → hook("cleared")。
+# 清理策略(在 clip_transfer.py)看 hook 做: rendered → 等文件拷完删批次;
+# cleared → 没人再粘了, 立刻删。
+#
+# 没装成(窗口创建失败)时 _set_hdrop_deferred_locked 会退回立即写入 ——
+# 功能不受影响, 只是没有粘贴感知(老行为)。
+
+WM_RENDERFORMAT = 0x0305
+WM_RENDERALLFORMATS = 0x0306
+WM_DESTROYCLIPBOARD = 0x0307
+_HWND_MESSAGE = -3
+
+_LRESULT = ctypes.c_ssize_t
+_WNDPROC = ctypes.WINFUNCTYPE(_LRESULT, wintypes.HWND, wintypes.UINT,
+                              wintypes.WPARAM, wintypes.LPARAM)
+
+
+class _WNDCLASSW(ctypes.Structure):
+    _fields_ = [
+        ("style", wintypes.UINT),
+        ("lpfnWndProc", _WNDPROC),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wintypes.HINSTANCE),
+        ("hIcon", wintypes.HICON),
+        ("hCursor", wintypes.HANDLE),
+        ("hbrBackground", wintypes.HBRUSH),
+        ("lpszMenuName", wintypes.LPCWSTR),
+        ("lpszClassName", wintypes.LPCWSTR),
+    ]
+
+
+user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT,
+                                  wintypes.WPARAM, wintypes.LPARAM]
+user32.DefWindowProcW.restype = _LRESULT
+user32.RegisterClassW.argtypes = [ctypes.c_void_p]
+user32.RegisterClassW.restype = wintypes.ATOM
+user32.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR,
+                                   wintypes.LPCWSTR, wintypes.DWORD,
+                                   ctypes.c_int, ctypes.c_int,
+                                   ctypes.c_int, ctypes.c_int,
+                                   wintypes.HWND, wintypes.HMENU,
+                                   wintypes.HINSTANCE, wintypes.LPVOID]
+user32.CreateWindowExW.restype = wintypes.HWND
+user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND,
+                               wintypes.UINT, wintypes.UINT]
+user32.GetMessageW.restype = ctypes.c_int
+user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+user32.DispatchMessageW.restype = _LRESULT
+user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+user32.SetClipboardData.restype = wintypes.HANDLE
+user32.OpenClipboard.argtypes = [wintypes.HWND]
+user32.OpenClipboard.restype = wintypes.BOOL
+kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+
+_render_lock = threading.Lock()
+_render_hwnd = None
+_render_ready = threading.Event()
+_render_pending = None           # list[str] | None: 延迟渲染待交的路径
+_render_hooks = {"rendered": None, "cleared": None}
+
+
+def set_files_hooks(rendered=None, cleared=None) -> None:
+    """登记延迟渲染回调(由 clip_transfer 挂上)。
+
+    rendered(paths): 有人来取文件列表了(Explorer 粘贴开始)
+    cleared():       剪贴板被别的程序替换/清空(这批文件没人再粘了)
+    """
+    _render_hooks["rendered"] = rendered
+    _render_hooks["cleared"] = cleared
+
+
+def _fire_render_hook(name, *args) -> None:
+    cbk = _render_hooks.get(name)
+    if cbk is None:
+        return
+
+    def _run() -> None:
+        try:
+            cbk(*args)
+        except Exception:  # noqa: BLE001
+            pass
+
+    threading.Thread(target=_run, daemon=True, name="ClipRenderHook").start()
+
+
+def _render_wndproc(hwnd, msg, wparam, lparam):
+    try:
+        if msg == WM_RENDERFORMAT:
+            if int(wparam) == CF_HDROP and _render_pending:
+                _set_hdrop_locked(_render_pending)
+                _fire_render_hook("rendered", list(_render_pending))
+            return 0
+        if msg == WM_RENDERALLFORMATS:
+            if _render_pending:
+                _set_hdrop_locked(_render_pending)
+            return 0
+        if msg == WM_DESTROYCLIPBOARD:
+            # 被销毁的是**上一次**挂上去的内容 —— 此刻 _render_pending 还没被
+            # 新的 apply 覆盖(EmptyClipboard 同步派发这条消息, 实测)。
+            _fire_render_hook("cleared",
+                              list(_render_pending) if _render_pending else [])
+            return 0
+    except Exception:  # noqa: BLE001
+        pass
+    return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+
+_render_wndproc_cb = _WNDPROC(_render_wndproc)   # 必须持引用, 否则被 GC
+
+
+def _render_thread_main() -> None:
+    global _render_hwnd
+    try:
+        hinst = kernel32.GetModuleHandleW(None)
+        wc = _WNDCLASSW()
+        wc.lpfnWndProc = _render_wndproc_cb
+        wc.hInstance = hinst
+        wc.lpszClassName = "ComBridgeClipRender"
+        user32.RegisterClassW(ctypes.byref(wc))
+        hwnd = user32.CreateWindowExW(0, "ComBridgeClipRender",
+                                      "ComBridgeClipRender", 0,
+                                      0, 0, 0, 0, _HWND_MESSAGE,
+                                      None, hinst, None)
+        if not hwnd:
+            _render_ready.set()
+            return
+        _render_hwnd = hwnd
+        _render_ready.set()
+        msg = wintypes.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+    except Exception:  # noqa: BLE001
+        _render_ready.set()
+
+
+def _ensure_render_window():
+    """惰性创建隐藏消息窗口(只一次), 返回 hwnd; 失败 None。"""
+    global _render_hwnd
+    if _render_hwnd:
+        return _render_hwnd
+    with _render_lock:
+        if _render_hwnd:
+            return _render_hwnd
+        _render_ready.clear()
+        threading.Thread(target=_render_thread_main, daemon=True,
+                         name="ClipRenderWnd").start()
+        _render_ready.wait(3.0)
+        return _render_hwnd
+
+
+def _set_hdrop_deferred_locked(paths: list[str]) -> bool:
+    """延迟渲染: 只登记 CF_HDROP, 真数据等别人来取(WM_RENDERFORMAT)才给。
+
+    调用方已 OpenClipboard(owner=渲染窗口) + EmptyClipboard。
+    窗口没建起来/登记失败 → 退回立即写入(老行为)。
+    """
+    global _render_pending
+    if _render_hwnd:
+        _render_pending = list(paths)
+        try:
+            r = user32.SetClipboardData(CF_HDROP, None)
+            # ★ 延迟渲染(传 NULL)成功时返回值也是 NULL(实测 GetLastError=0) ——
+            #   不能拿返回值判成败; 用 IsClipboardFormatAvailable 确认格式已登记。
+            if r or user32.IsClipboardFormatAvailable(CF_HDROP):
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        _render_pending = None
+    return _set_hdrop_locked(paths)
 
 
 # --- 序列化(与 Deskflow 的 IClipboard::marshall 同构) -----------------
