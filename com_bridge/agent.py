@@ -657,84 +657,64 @@ class Agent:
             self._tone_loop(cap, clock)
             cap.stop()
             return
-        # ★★★ 静音补包必须按**实时速率**补足, 否则队列会被抽干。
-        #
-        #   实测根因(2026-10-20, tools/verify_audio_capture_path.py):
-        #     旧实现每次 read 超时只补**一个** 120 帧包(2.5ms),
-        #     而 read 每 30ms 超时一次 -> 供给速率 ≈ 2.5ms/30ms = 83ms/s,
-        #     而主机消费速率是 1000ms/s。缺口 12 倍!
-        #     实测水位: 0→2→4→6... 每 200ms 只涨 2ms, 29% 的时间
-        #     低于 20ms(目标 60ms), 欠载 1275 次/20s。
-        #     队列被抽干 -> 渲染缓冲见底 -> 波形断裂 = **周期性噼啪声**。
-        #
-        #   ★ 与 _tone_loop 同一个道理: 必须用 **catch-up 语义** ——
-        #     "自上次发包以来过了多少真实时间, 就补多少帧",
-        #     一次补齐。供给速率因此严格等于时钟速率, 与调度抖动无关。
-        #
-        #   注意: 有声音时不能补静音(会盖掉真实音频), 所以只在
-        #   连续读不到数据(silence_ticks >= 2)时进入补包分支;
-        #   但一旦进入, 就必须一次补齐这段时间的全部缺口。
+        # ★★★ 静音补包(v0.5, 决策 47): 用**设备时钟(QPC)**按 2.5ms 小包
+        #   均匀补, 不再用 monotonic 的 30ms catch-up 大突发。
+        #   旧实现两个毛病:
+        #     ① 时间进程用 time.monotonic() 而不是设备 QPC —— 与真实采样时钟
+        #        有漂移, 静音结束/长静音后时间轴与设备时钟错位;
+        #     ② read 超时 30ms → 一次补 12 个包(30ms 突发) → 主机队列瞬间
+        #        +30ms 再被抽走, 水位锯齿; 突发还会污染到达率测量(旧控制器
+        #        振荡的诱因之一)。
+        #   现在: 静音模式下标点 = 上一块有声数据的 qpc 终点, 每次补出去的
+        #   时间戳严格按 pkt_dur_us 推进; 循环用短超时轮询(≈3ms), 每次最多
+        #   补 8 包(20ms)兜底, 正常情况 1~2 包/轮。
         SEND_FRAMES = 120
         pkt_dur_us = int(SEND_FRAMES * 1_000_000 / cap.rate)
         self._capture_t0 = time.monotonic()
-        # 补包用的"上次补到的时间点"(音频时钟域)
-        self._silence_last_ts = 0
+        self._silence_anchor_qpc = None       # 静音补包锚点(本地 QPC 域, µs)
         while not self._stop.is_set():
-            r = cap.read(timeout_s=0.03)
+            _in_sil = getattr(self, "_silence_ticks", 0) >= 2
+            r = cap.read(timeout_s=0.002 if _in_sil else 0.031)
             if r is None:
-                # ★★★ 静音时 WASAPI **不返回任何包**(实测: read 全是 None)。
-                #   若此时什么都不发, 主机的音频时间轴就出现**空洞** ——
-                #   主机的 `pop_aligned` 按时间戳取数据, 它看到的下一包
-                #   时间戳突然跳到很远的将来, 于是把这段当成"巨大滞后",
-                #   触发重复/跳过样本 -> 可听杂音; 而且水位在静音期间
-                #   掉到 0, 恢复有声时又要重新攒 -> 每次静音后都有一下响。
-                #
-                #   修法: 静音期间**主动补发全零包**, 保持时间轴连续。
-                #   只在"确实静音"时补(连续多次 read 超时), 且带正确的
-                #   时间戳, 让主机的队列看到连续的流。
+                # ★ 静音时 WASAPI 不返回任何包(read 全是 None); 静音期必须
+                #   主动补全零包保持主机侧时间轴连续(否则恢复有声时水位已
+                #   掉到 0, 又要重新攒 -> 每次静音后都有一下响)。
                 self._silence_ticks = getattr(self, "_silence_ticks", 0) + 1
                 if self._silence_ticks >= 2:
-                    # ★★★ catch-up: 算出"自上次补包以来过了多少真实时间",
-                    #   一次补足那么多帧(按 120 帧一片切分)。
-                    #   这样供给速率 == 消费速率, 队列不会掉。
-                    now_mono = time.monotonic()
-                    last_mono = getattr(self, "_silence_last_mono", None)
-                    if last_mono is None:
-                        last_mono = now_mono
-                    elapsed = now_mono - last_mono
-                    # 至少补 1 片, 但**不无限补**(极端卡顿时别一次性
-                    # 灌几百 ms, 那会造成主机侧队列突增 -> 削波爆音)
-                    need_frames = int(elapsed * cap.rate)
-                    max_frames = cap.rate // 4      # 上限 250ms
-                    if need_frames < SEND_FRAMES:
-                        need_frames = SEND_FRAMES
-                    if need_frames > max_frames:
-                        need_frames = max_frames
-                    self._silence_last_mono = now_mono
-
-                    silent = b"\x00" * (need_frames * cap.block_align)
-                    # ★ 时间戳必须**接在上一包之后**(严格递增),
-                    #   不能用 now_us() —— 那可能与上一包乱序, 而主机侧
-                    #   pop_aligned 依赖时间戳单调, 乱序会被当成"滞后"。
-                    last = getattr(self, "_last_audio_ts", 0)
-                    base = last if last else now_us()
-                    sent_f = 0
-                    while sent_f < need_frames:
-                        n = min(SEND_FRAMES, need_frames - sent_f)
-                        piece_ts = base + int(sent_f * 1_000_000 / cap.rate)
+                    if self._silence_anchor_qpc is None:
+                        self._silence_anchor_qpc = getattr(
+                            self, "_last_qpc_end_us", 0) or (
+                            time.perf_counter_ns() // 1000)
+                        # 静音期 qpc 不更新 -> 清掉连续性基准, 免得恢复有声时
+                        # 把整段静音误报成"采集时间线断口"
+                        self._prev_qpc = 0
+                        self._prev_qpc_frames = 0
+                    now_q = time.perf_counter_ns() // 1000
+                    anchor = self._silence_anchor_qpc
+                    k = 0
+                    while now_q - anchor >= pkt_dur_us and k < 8:
+                        ts_s = anchor
+                        if clock is not None and clock.synced:
+                            ts_s = clock.local_to_remote(anchor)
+                        _prev = getattr(self, "_last_audio_ts", 0)
+                        if _prev and ts_s <= _prev:
+                            ts_s = _prev + 1
+                        silent = b"\x00" * (SEND_FRAMES * cap.block_align)
                         self._audio_tx.send(
-                            b"\x00" * (n * cap.block_align),
+                            silent,
                             rate=cap.rate,
                             bits=cap.bits,
                             channels=cap.channels,
                             chan_mask=0x3,
-                            ts_us=piece_ts,
+                            ts_us=ts_s,
                         )
-                        sent_f += n
-                    self._last_audio_ts = base + int(
-                        need_frames * 1_000_000 / cap.rate)
-                    self.stats["silence_sent"] = \
-                        self.stats.get("silence_sent", 0) + sent_f
+                        self._last_audio_ts = ts_s + pkt_dur_us
+                        anchor += pkt_dur_us
+                        k += 1
+                    if k:
+                        self._silence_anchor_qpc = anchor
+                        self.stats["silence_sent"] = \
+                            self.stats.get("silence_sent", 0) + k * SEND_FRAMES
                 continue
             self._silence_ticks = 0
             pcm, flags, qpc = r
@@ -792,12 +772,14 @@ class Agent:
             #   严格按采样率线性推进, 是真正的时间轴基准。
             if qpc and qpc > 0:
                 # qpc 单位 100ns -> us
-                ts = int(qpc) // 10
+                _ts_local = int(qpc) // 10
+                ts = _ts_local
                 # 转到主机时钟域(两边设备时钟可能有偏移, 由 clock 校正)
                 if clock is not None and clock.synced:
                     ts = clock.local_to_remote(ts)
             else:
-                ts = now_us()
+                _ts_local = now_us()
+                ts = _ts_local
                 if clock is not None and clock.synced:
                     ts = clock.local_to_remote(ts)
             # ★★★ 时间戳必须**严格单调递增**。
@@ -811,9 +793,9 @@ class Agent:
             _prev_ts = getattr(self, "_last_audio_ts", 0)
             if _prev_ts and ts <= _prev_ts:
                 ts = _prev_ts + 1
-            # 静音->有声 切换时, 补包的"catch-up 基准"要重置,
-            # 否则下一次进入静音分支会从过时的时间点起算, 补出过量音频。
-            self._silence_last_mono = None
+            # 静音->有声 切换时, 静音补包锚点要重置, 否则下一次进入静音
+            # 分支会从过时的时间点起算, 补出过量音频。
+            self._silence_anchor_qpc = None
             # ★★★ 按 MTU 分包发送(2026-10-19 关键修正)。
             #
             #   根因: 一包 480 帧 x 2ch x 32bit = **3840 字节**,
@@ -833,6 +815,9 @@ class Agent:
             SEND_FRAMES = 120
             per = SEND_FRAMES * cap.block_align
             total_frames = len(pcm) // cap.block_align
+            # 本块末帧对应的本地 QPC 时刻(µs) —— 静音补包的锚点
+            self._last_qpc_end_us = _ts_local + int(
+                total_frames * 1_000_000 / cap.rate)
             sent = 0
             base_ts = ts
             while sent < total_frames:

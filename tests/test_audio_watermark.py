@@ -34,21 +34,21 @@ import com_bridge.audio as audio_mod  # noqa: E402
 from com_bridge.server import Server  # noqa: E402
 
 
-def test_ratio_trim_limit_is_large_enough():
-    """★ 积分权限必须能覆盖设备时钟失配(实测 0.2~0.5%)。
+def test_ratio_authority_is_bounded_and_clocked():
+    """★ v0.5(决策 47) 之后: ratio 不再做水位纠偏, 只表示两路时钟速率比。
 
-    原值 0.002(±0.2%)导致水位撞顶; 现为 0.010(±1.0%)。
+    旧控制器的积分权限 ±1%(RATIO_TRIM_LIMIT) 是"水位靠 ratio 拉回来"
+    思路的产物 —— 日志显示正是它和单向 P/死区积分一起把环路踢成
+    满量程振荡(ratio 0.985↔1.014, 水位 0↔192ms, 削波几百次/5s)。
+    新结构: ratio = 到达帧率 / 设备消费帧率(两路都是 45s 长窗回归斜率),
+    且限幅在 1±0.5%(只防测量异常); 水位另由 crossfade_drop 处理。
     """
     src = inspect.getsource(Server._render_loop)
-    assert "RATIO_TRIM_LIMIT = " in src
-    # 提取数值
-    import re
-    m = re.search(r"RATIO_TRIM_LIMIT = ([0-9.]+)", src)
-    assert m, "RATIO_TRIM_LIMIT 必须是字面量"
-    val = float(m.group(1))
-    assert val >= 0.005, (
-        f"积分权限 {val} 太小, 无法吸收设备时钟失配(实测 0.3% 时"
-        f"水位会单调爬升到 max_ms)")
+    assert "ClockRateEstimator" in src, "速率估计必须用长窗回归估计器"
+    assert "RATIO_TRIM_LIMIT" not in src, "不得再让 ratio 承担水位积分"
+    assert "RATIO_P_MAX" not in src, "不得再有单向 P 项"
+    assert "0.995" in src and "1.005" in src, "ratio 必须限幅 ±0.5%"
+    assert "_render_rate" in src and "arrival_rate" in src
 
 
 def test_level_hard_guard_exists():

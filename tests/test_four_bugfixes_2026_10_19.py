@@ -152,36 +152,32 @@ def test_tick_guard_does_not_block_reopen():
 # --- BUG D: 水位软阈值 ------------------------------------------------
 
 def test_watermark_control_is_smooth_sliding():
-    """★★★ 水位控制必须是"每轮小步滑窗", 不是"越限就大砍一刀"。
+    """★★★ v0.5(决策 47): 水位管理 = 交叉淡化滑窗丢弃, 不是 ratio 追水位。
 
-    用户证据: 爆音阈值始终紧跟水位上限(300/200/80ms)
-    -> 噪音来自执行上限的机制本身(一次性丢弃 = 硬切 = 爆音)。
+    用户证据: 爆音阈值始终紧跟水位上限 -> 噪音来自执行上限的机制本身
+    (硬切/一次大砍)。旧机制(单向 P 调 ratio + 每轮 0.5ms 硬切 trim)在
+    真机日志里表现为限幅振荡 —— 只在一次小扰动之后发生, 然后几十秒到
+    几分钟才自己收敛(用户:"偶尔杂音, 过一会儿自动缓解")。
 
-    新机制有两层:
-      a) **比例项 P**: 水位超过目标 -> ratio 略增 -> 重采样器多消费,
-         完全不丢样本(最快无感);
-      b) **小步 trim**: 仍超软阈值时, 每轮最多丢 2ms(断口极小)。
-    不再有"budget 叠加超调量一次猛灌"的机制(那会产出一大段 PCM,
-    WASAPI 放不下的部分被截掉 = 又一次硬切)。
+    新机制:
+      a) 快快对时钟: ratio 只来自两路 45s 长窗回归斜率, 带内不动;
+      b) 水位超过 1.5×目标才做一次等/线性交叉淡化滑窗丢弃(≤8ms,
+         6ms 淡化), 没有采样台阶, 频率低(冷却 0.25s)。
     """
     src = inspect.getsource(srv_mod.Server._render_loop)
-    # a) 比例项 —— 用**真实 WASAPI** 实测有效:
-    #    供给快 2% 时 ratio=1.008 把水位峰值从 55ms 压到 20ms 且零丢弃
-    #    (tools/verify_ratio_real_wasapi.py)。
-    #    机制: pop_aligned 的 input_budget = max_frames × ratio,
-    #    ratio 变大 -> 队列真正多被取出, 而产出帧数不变 -> 水位下降。
-    assert "RATIO_P_MAX" in src, "必须有比例项让重采样器先行消化"
-    assert "over" in src, "比例项应随超调程度增长"
-    # b) 小步滑窗作为**兜底**(阈值放宽到 1.8x, 日常由比例项负责)
-    assert "max_skip_ms" in src, "trim 必须限幅(小步)"
-    assert "1.8" in src, "兜底阈值应为 1.8x 目标"
-    # 不应再有"叠加超调量猛灌预算"
-    assert "over_ms" not in src, (
-        "不得再用 over_ms 叠加预算(会一次猛灌再截断)")
+    assert "crossfade_drop" in src, "水位修正必须走交叉淡化滑窗"
+    assert "LEVEL_HIGH_FACTOR" in src, "必须有水位带阈值"
+    assert "RATIO_P_MAX" not in src, "单向 P 项(振荡能源)必须移除"
+    assert "RATIO_KI_SLOW" not in src, "死区积分(振荡能源)必须移除"
+    assert "RATIO_SLEW" not in src, "ratio slew 跟踪(旧控制器)必须移除"
+    # 每次丢弃量必须有上限(不能一次削到底)
+    assert "DROP_MS_MAX" in src
+    assert "XFADE_MS" in src
 
 
 def test_hard_guard_still_present():
-    """240ms 硬兜底必须保留(处理极端失控)。"""
+    """240ms 硬兜底必须保留(处理极端失控), 且水位修正走 crossfade。"""
     src = inspect.getsource(srv_mod.Server._render_loop)
-    assert "trim_to" in src, "硬兜底仍要一次性弃帧"
+    assert "crossfade_drop" in src, "水位修正走交叉淡化丢弃"
     assert "max_level_ms" in src
+

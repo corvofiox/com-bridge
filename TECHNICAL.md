@@ -233,6 +233,12 @@ python -m com_bridge.loopback_test --seconds 12 --tone-hz 440
     * 文案: 标题「管理员权限」; 副标题按 `is_elevated()` 分"正以管理员身份运行" / "下次启动起以管理员身份运行（当前进程仍是普通权限）"; collect_status/agent 日志里的「管理员自启」统一改「管理员权限」。
     * ★ 发现: `tests/test_elevated.py::test_child_writes_result_file` 原本**真的**调用 `_run_elevated_child("install")` —— 在提权 ssh 会话里跑 pytest 会把系统上的真实任务重注册成源码兜底形态(`python -m com_bridge.gui --autostart`), 这正是 14:24 桌面任务被"改回 python"的真凶! 已改为 monkeypatch `_do_install_admin`。
     * 回归锁: `tests/test_admin_permission_split.py`(10 项)、`tests/test_uipi.py` 管理员段按新模型改写。
+47. **音频同步重做(0.5.0): "速率"与"水位"拆开 —— ratio 只来自两路 45s 长窗回归, 水位靠交叉淡化滑窗丢弃**(2026-12-16 日志实测, 用户批准大改)。
+    * 现象(桌面机 1 小时日志 ~600 条 5s 快照): 安静期 ratio=1.0000±0.0005、peer 水位 55-65ms、削波/欠载计数冻结(完美); 一次小扰动后进入发作期: ratio 在 0.985↔1.01445 满量程摆、水位 15↔96↔15(整体 0↔192ms)、削波 +435/5s、见底 195→256、渲染缓冲最低 20-25ms、欠载几百/5s, 持续几十秒~几分钟才自己收敛 —— 正是用户说的"偶尔有点杂音, 过一会儿自动缓解"。
+    * 根因(代码层): ① 一个 `ratio` 身兼三职(时钟速率差 / 水位纠偏 / 音高): 死区 15% 积分(权限 ±1%、无抗饱和)+ 只在水位高才生效的单向 P(0.8%)+ 每轮硬切 `trim_to`(0.5ms)+ slew×8 —— 水位一高就被 P+积分顶到限幅 → 抽干 → 见底 → 回补 → 再削, 限幅振荡; ② `trim_to` 硬砍头每次都是采样级台阶(几百次/5s = 可听沙沙); ③ 到达率前馈 = 4s 窗 + EWMA, 窗口端点是"某一包的到达瞬间", 网络突发/丢包/边界抖动直接进分母(实测读数 47516↔48092 = ±1%); ④ agent 静音补包按 `time.monotonic()` 30ms catch-up, 一次补 12 包(30ms 突发)且不走设备 QPC; ⑤ `pop_aligned` 的 `horizon` 是死变量, ts 只进统计/`head_lag` → 偶发 ts 阶跃(NTP offset 原始样本跳变 37-51 次, 最大 117.8ms)误触 `pop_any` 重同步。
+    * 新结构(0.5.0): ① `audio_sync.ClockRateEstimator`: 45s 滚动窗口最小二乘斜率(0.1s 采样、残差 MAD 剔除、>0.5s 大断档清窗、<1s 乱序不重置、带锁); 到达帧率(`AlignedStreamBuffer._arrival_est`)与设备消费帧率(`Server._render_rate`, `consumed = written_total − padding`)各一个 → `ratio = 到达/消费`, 0.5s 节拍慢速逼近(每拍 ≤0.0005), 限幅 **±0.5%**(0.995~1.005); ② 水位: 带内不动; >1.5×`jitter_ms` 才 `crossfade_drop`(线性交叉淡化 6ms 叠接、丢 ≤8ms、冷却 0.25s; >`max_level_ms()` 单次 ≤100ms 硬兜底, 仍交叉淡化, 无采样台阶); ③ agent 静音: 锚点 = 上一块末帧 qpc 终点(`_last_qpc_end_us`, 本地 QPC µs), 按 2.5ms 单包均匀补(SEND_FRAMES=120), 静音模式用 0.002s 短超时轮询、每轮最多 8 包; 静音期清 `_prev_qpc` 免得恢复有声时把静音时长误报成断口。
+    * 不动的: WASAPI 100ms 渲染缓冲(补到 95ms)、BoundaryFader 边界淡入淡出、起播抹平、Resampler(32-tap Kaiser sinc)、协议字段、NTP 对时。
+    * 回归锁: `tests/test_audio_sync_v2.py`(估算器: 抖动下精度/断档清窗/轻微乱序/异常延迟/零跨度; crossfade_drop: 32/16bit 连续性、跨 chunk、数据不足拒绝; 源码守卫: 旧控制器常量/RATIO_* 必须消失、ratio 限幅 ±0.5%、note_packet 接长窗估计器、agent 静音走 QPC 节奏), `tests/test_audio_watermark.py` 与 `tests/test_four_bugfixes_2026_10_19.py` 对应断言随设计改写。全量 962 passed / 1 skipped + 1 环境性托盘失败(SSH 非交互)。
 
 
 ### 开机自启(静默, 不需要管理员)
@@ -595,7 +601,7 @@ DELETE 权限 -> 传输期间资源管理器报"文件正在使用"(WinError 32)
 * 键鼠共享假设键鼠物理接在主电脑上; 副电脑自己的键鼠仅在同时操作时生效, 没有做仲裁。
 * 全链路要求两端采样率一致(通常都是 48kHz); 不一致时该路会被丢弃而非重采样(`peer_rejected` 计数)。
 * 约 60ms 的固定延迟来自抖动缓冲, 对视频/音乐无感, **竞技游戏不可接受**; 游戏音频建议留在本机渲染。
-* 注入提权窗口(UAC/管理员程序; 任务管理器、ThrottleStop 等)需要本程序也以管理员运行 —— 否则 UIPI 会静默丢弃注入(见决策 44)。在界面里开启「管理员自启」可一次解决(登录后以最高权限静默启动)。
+* 注入提权窗口(UAC/管理员程序; 任务管理器、ThrottleStop 等)需要本程序也以管理员运行 —— 否则 UIPI 会静默丢弃注入(见决策 44)。在界面里开启「管理员权限」即可(见决策 46)。
 * 未加密, 仅适合可信局域网。
 * **对称 NAT 下打洞会失败**: 双向心跳能穿透常见的锥形 NAT(含家用路由器与 OpenWrt 默认 masquerade), 但若两端都在严格对称 NAT 之后则无法建立直连。此时应把两台机器放在同一网段(或让副电脑走桥接而非 NAT)。
 * 网络诊断: 若鼠标过不去, 先看 GUI 的"控制权 / 转发 / 已发 / 收到 N 包"几项 —— 它们能把故障定位到"没收到物理输入"、"判定没触发"、"发不出去(地址/防火墙)"还是"收到了没解出来"。

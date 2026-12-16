@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import threading
 import time
 from collections import deque
@@ -28,6 +29,7 @@ from ctypes import POINTER as P, c_byte, c_uint32 as UINT32, c_uint64 as UINT64
 
 from comtypes import CLSCTX_ALL, COMMETHOD, GUID, HRESULT, IUnknown, POINTER, CoInitialize, CoUninitialize
 
+from .audio_sync import ClockRateEstimator
 from .protocol import FMT_S24, frame_bytes_per_sample
 
 
@@ -820,10 +822,6 @@ class AlignedStreamBuffer:
     可以直接混音。
     """
 
-    # 到达速率统计的窗口长度(秒)。见 note_packet 的说明: 窗口太短则噪声
-    # 大于要修正的失配量, 前馈会变成噪声注入。
-    RATE_WINDOW_S = 4.0
-
     def __init__(self, channels: int, block_align: int, bits: int,
                  rate: int, name: str = "stream",
                  target_ms: float = 60.0, min_ms: float = 20.0,
@@ -844,13 +842,9 @@ class AlignedStreamBuffer:
         self.frames_out = 0
         self.dropped = 0
         self.underruns = 0
-        # 到达速率统计(前馈控制依据): 用接收端本地时钟测, 避免被发送端
-        # 时钟误差污染 —— 详见 note_packet 的说明。
-        self._rate_lock = threading.Lock()
-        self._rate_t0: float | None = None
-        self._rate_frames = 0
-        self._rate_windows = 0
-        self._arrival_rate = 0.0
+        # 到达速率估计(v0.5): 用接收端本地时钟 + 45s 滚动回归斜率,
+        # 详见 note_packet 的说明。
+        self._arrival_est = ClockRateEstimator(window_s=45.0, min_span_s=8.0)
 
     # -- 写入 ----------------------------------------------------------
 
@@ -1095,53 +1089,87 @@ class AlignedStreamBuffer:
             self.dropped += dropped
             return dropped
 
-    def note_packet(self, ts_us: int, frames: int) -> None:
-        """外部喂入采样率观测点(由 AudioReceiver 每帧调用)。"""
-        self._tracker.update(ts_us, frames)
-        # ★ 同时维护"按本地时钟计的到达速率" —— 这是前馈控制的依据。
-        #   仅凭包内 ts 差算速率会被发送端时钟误差污染; 用接收端本地
-        #   时钟统计"每秒实际到多少帧"才是闭环/前馈真正需要的信息。
-        now = time.monotonic()
-        with self._rate_lock:
-            if self._rate_t0 is None:
-                self._rate_t0 = now
-                self._rate_frames = 0
-                return
-            self._rate_frames += frames
-            span = now - self._rate_t0
-            # ★ 用**长窗口**(默认 4s)统计到达率。
-            #   1s 窗口的读数噪声高达 ±0.7%(实测 47919~48625), 比需要修正
-            #   的失配量(通常 <0.5%)还大 —— 拿它做前馈等于把噪声注入
-            #   读取速率, 表现为 ratio 持续小幅乱跳(音调抖动)。
-            #   窗口拉长到 4s 后噪声按 √N 下降到 ±0.35%, 再叠加 EWMA 平滑
-            #   (α=0.3)可到 ±0.1% 量级, 足以支撑前馈。
-            if span >= self.RATE_WINDOW_S:
-                inst = self._rate_frames / span
-                # ★★★ 2026-10-21: **钳制到合理范围**再喂养前馈。
-                #   实测启动阶段的窗口读数只有 26000~42000(远低于 48000):
-                #   连接握手、采集线程起来、首批缓冲回填都会让前 1~2 个
-                #   窗口严重偏低。若不钳制, ratio_ff 会被拖到 0.55, 而 ratio
-                #   下限是 0.985 -> 控制器"故意放慢消费" -> 水位降不下来,
-                #   一直压在削波阈值上 -> 持续丢样本 -> 持续爆音, 几十秒后
-                #   读数收敛才恢复(正是用户描述的"刚连接时离谱、随后好转")。
-                #   设备晶振失配实际不可能超过 ±2%, 超出部分一律视为测量噪声。
-                lo, hi = 0.98 * self.rate, 1.02 * self.rate
-                inst = min(max(inst, lo), hi)
-                if self._rate_windows >= 1:
-                    self._arrival_rate = (0.7 * self._arrival_rate + 0.3 * inst
-                                          if self._arrival_rate > 0 else inst)
+    def crossfade_drop(self, drop_frames: int, xfade_frames: int) -> int:
+        """用线性交叉淡化把队首的 `drop_frames` 帧"揉"掉(无采样台阶)。
+
+        v0.5 替代 trim_to 的硬切(每次丢样本都是波形断崖 → 可听沙沙)。
+        取队首 S[0 : drop+xfade] 共 need 帧, 产出 xfade 帧:
+            out[i] = S[i]*(1-w) + S[i+drop]*w,  w = i/(xfade-1)
+        out[0] = S[0]、out[-1] = S[drop+xfade-1] —— 与前后音频天然连续;
+        用线性(而非等功率)是因为 x/y 是同一信号的相邻两段(强相关),
+        线性叠接无能量隆起、不会瞬时过冲。
+        用 out 替换队首 need 帧 → 队列少了 drop 帧(时间压缩)。
+        返回实际丢弃的帧数; 0 = 没做(数据不足/参数非法)。
+        """
+        if drop_frames <= 0 or xfade_frames <= 1 or self.bits not in (16, 32):
+            return 0
+        import numpy as np
+        need = int(drop_frames) + int(xfade_frames)
+        with self._lock:
+            if self._buffered_frames() < need + 96:
+                return 0
+            front_ts = self._buf[0][0] if self._buf else 0
+            chunks = []
+            remaining = need
+            while remaining > 0 and self._buf:
+                ts, pcm = self._buf[0]
+                n = len(pcm) // self.block_align
+                if n <= remaining:
+                    chunks.append(pcm)
+                    self._buf.popleft()
+                    remaining -= n
                 else:
-                    # 第一个窗口仍然丢弃: 它最容易受启动突发影响。
-                    pass
-                self._rate_windows += 1
-                self._rate_t0 = now
-                self._rate_frames = 0
+                    keep = remaining * self.block_align
+                    chunks.append(pcm[:keep])
+                    self._buf[0] = (ts, pcm[keep:])
+                    remaining = 0
+            head = b"".join(chunks)
+            if remaining != 0:
+                # 理论上不会到(上面检查过帧数); 原样放回不破坏数据
+                if head:
+                    self._buf.appendleft((front_ts, head))
+                return 0
+            if self.bits == 32:
+                arr = np.frombuffer(head, dtype="<f4").reshape(
+                    -1, self.channels).astype(np.float32, copy=False)
+                x = arr[:xfade_frames]
+                y = arr[drop_frames:drop_frames + xfade_frames]
+                w = np.linspace(0.0, 1.0, xfade_frames,
+                                dtype=np.float32)[:, None]
+                out = (x * (1.0 - w) + y * w).astype(np.float32)
+                out_bytes = out.tobytes()
+            else:  # 16-bit PCM
+                arr = (np.frombuffer(head, dtype="<i2").reshape(
+                    -1, self.channels).astype(np.float32) / 32768.0)
+                x = arr[:xfade_frames]
+                y = arr[drop_frames:drop_frames + xfade_frames]
+                w = np.linspace(0.0, 1.0, xfade_frames,
+                                dtype=np.float32)[:, None]
+                out = np.clip(x * (1.0 - w) + y * w, -1.0, 1.0) * 32767.0
+                out_bytes = out.astype("<i2").tobytes()
+            self._buf.appendleft((front_ts, out_bytes))
+            self.dropped += int(drop_frames)
+            return int(drop_frames)
+
+    def note_packet(self, ts_us: int, frames: int) -> None:
+        """外部喂入采样率观测点(由 AudioReceiver 每帧调用)。
+
+        v0.5(决策 47): 到达速率改用 ClockRateEstimator 的长窗(45s)最小二乘
+        斜率, 不再用 "4s 窗口计数 / EWMA"。
+          * 4s 窗口 + EWMA 的读数会被到达突发/丢包/窗口边界抖动打到 ±1~2%
+            (旧日志实测 47516↔48092), 等于往重采样比例里注入噪声;
+          * 45s 回归的斜率把到达抖动平均掉, 单次扰动权重是 1/N;
+          * 大断档(停顿/重连)由估计器自己清窗重估。
+        ts_us 仍然喂给 StreamClockTracker(仅作诊断/兼容, 不再参与调度)。
+        """
+        self._tracker.update(ts_us, frames)
+        self._arrival_est.note(time.monotonic(), float(self.frames_in))
 
     @property
     def arrival_rate(self) -> float:
-        """本机时钟实测的到达帧率(帧/秒); 未知时返回 0。"""
-        with self._rate_lock:
-            return self._arrival_rate
+        """本机时钟实测的到达帧率(帧/秒); 还在积累样本时返回 0。"""
+        s = self._arrival_est.slope()
+        return s if s and s > 0 else 0.0
 
     def stats(self) -> dict:
         return {

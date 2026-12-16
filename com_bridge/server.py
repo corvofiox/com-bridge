@@ -1004,69 +1004,31 @@ class Server:
         # 完整的抖动缓冲。没有这一步: 水位从 0 起步, 供给与消费恰好
         # 相等时水位永远贴 0, 渲染端偶发"队列空"→ 静音簇。
         primed = False
-        # ── 漂移补偿的闭环控制 ──────────────────────────────────────
-        # 每轮渲染读出渲染缓冲的水位误差, 换算成"本次多读/少读几帧",
-        # 累积成 ratio 微调量。这是**闭环**: 水位高(发送快于消费)→少产出,
-        # 水位低→多产出, 与发送端速率估计无关, 长期必然收敛。
-        # 之前依赖 StreamClockTracker 的开环估计: 发送端 Event.wait 的
-        # 实际节奏(20.104ms)与设备时钟(20.000ms)的 ~0.5% 失配, 加上
-        # EWMA 滞后与对时误差, 长期积累成渲染缓冲 overflow → 每秒几十次
-        # 均匀小爆音。闭环直接消灭这个失配。
-        #
-        # ★ ratio 必须**平滑变化**(每轮限幅 RATIO_SLEW):
-        #   实测 ratio 阶跃时, Resampler 相邻输出样本的插值映射会移动
-        #   整帧, 表现为**成簇的密集小跳变**(簇间隔≈闭环时间常数) ——
-        #   正是用户听到的持续杂音。限幅后 τ≈2s, 闭环仍收敛但无突变
-        #   (tests/test_resampler_stream.py 的平滑 ratio 用例零跳变)。
-        #
-        # ★ 起播攒水位 + FIFO 取数后, **不要**再用 padding 做 ratio 闭环:
-        #   padding 由渲染循环自己的写入决定(自反馈), 会与 peer 水位
-        #   打架形成极限环(实测 ratio 饱和到 1.03、水位 0~60ms 震荡)。
-        #   漂移的修正改为**直接读 peer 水位**: peer 水位 > 目标 → 多读
-        #   (ratio<1), < 目标 → 少读(ratio>1)。单控制器, 无自反馈。
+        # ── 速率匹配 + 水位管理 (v0.5 重做, 见 TECHNICAL.md 决策 47) ───────
+        # 旧实现让**一个 ratio** 同时干三件事: 时钟速率差 / 水位纠偏 / 音高,
+        # 而且纠偏用的是 死区积分 + 单向 P + 每轮硬切 trim —— 一次小扰动就
+        # 会把环路踢成满量程振荡(日志实测 ratio 在两端限幅间来回摆, 水位
+        # 0↔192ms), 听感即"偶尔杂音, 过一会儿自己好"。新结构把它们拆开:
+        #   ① 速率: 到达帧率、设备消费帧率各自用 45s 滚动窗口最小二乘斜率
+        #      估计(ClockRateEstimator) → ratio = 两者之比, 慢速逼近;
+        #   ② 水位: 带内不动; 超过 1.5×目标才做一次"线性交叉淡化滑窗"
+        #      丢弃(≤8ms, 6ms 淡入淡出, 没有采样台阶);
+        #   ③ 欠载时沿用原来的 fade/静音逻辑。
+        from .audio_sync import ClockRateEstimator
+        self._render_rate = ClockRateEstimator(window_s=45.0, min_span_s=8.0)
+        self._written_total = 0
         ratio = 1.0
-        # ±1.5%: 给 PI 足够调节裕度。
-        #   ★ 范围不能太窄: 实测净流入(供给-消费)可达 0.2%, 若下限只到
-        #     0.995(=消耗降 0.5%)看似够用, 但闭环还要同时吸收 Resampler
-        #     本身约 0.05% 的结构性泄漏, 叠加后 PI 会长期贴在下限 ——
-        #     表现为"水位永远到不了目标且 ratio 顶死", 而 ratio 顶死意味
-        #     着音调被固定压低, 失去调节能力。
-        #   ±1.5% 对应的最大音调偏差约 1.5%(≈1/4 半音), 只在极端失配时
-        #   短暂触及; 稳态 ratio 应落在 1.000±0.002。
-        ratio_min, ratio_max = 0.985, 1.015
-        # 比例项最大提速(见下面 want 的计算处): 0.8% 采样率偏移
-        # ≈ 每秒消化 8ms 积压, 音调偏移 <1/8 半音(听不出)。
-        RATIO_P_MAX = 0.008
-        RATIO_SLEW = 0.00002          # 每轮(≈10ms)最大变化, τ≈2s
-        # 慢速修正增益: 极小(时间常数数十秒), 只用来消除前馈的残余稳态
-        # 误差, 不与水位噪声耦合 —— 增益一大就会重新变成震荡的纯 PI。
-        RATIO_KI_SLOW = 0.00002
-        # 死区: 水位偏差在 ±15% 内视为正常噪声, 不驱动积分器。
-        # (水位本身有 ±15ms 噪声, 对应 ±25%; 取 15% 让积分器只对真正的
-        #  长期偏离动作 —— 目标 60ms 时即 ±9ms 内不动作。)
-        RATIO_DEADZONE = 0.15
-        # 积分项权限上限。
-        # ★★★ 从 ±0.2% 放宽到 ±1.0%(实测依据
-        #   tools/exp_integral_authority.py):
-        #   前馈 ratio_ff = arrival_rate/48000 测的是"agent 每秒发来多少帧",
-        #   而**消费速率由 WASAPI 设备时钟决定**, 两者可能差 0.2~0.5%
-        #   (共享模式尤其明显)。这个失配前馈**完全看不见**, 只能靠积分吸收。
-        #   原来只给 ±0.2%, 一旦真实失配超过它, 积分就饱和 ->
-        #   水位单向爬升 -> 撞 max_ms(用户实测"一直加, 加到上限就不走了")。
-        #   模拟(消费慢 0.3%): ±0.2% 时水位 10→370ms 单调上涨;
-        #   ±1.5% 时能回落到 17ms。这里取 ±1.0%: 足够覆盖常见设备失配,
-        #   又留出前馈的调节裕度(总 ratio 仍被 ratio_min/max 钳在 ±1.5%)。
-        RATIO_TRIM_LIMIT = 0.010
-        self._ratio_integral = 0.0
+        ratio_target = 1.0
+        _next_rate_update = 0.0
+        self._next_level_fix = 0.0
+        LEVEL_HIGH_FACTOR = 1.5
+        LEVEL_FIX_COOLDOWN_S = 0.25
+        DROP_MS_MAX = 8.0
+        XFADE_MS = 6.0
         # 渲染缓冲补到接近满(留 5ms 余量防 write 溢出):
-        # ★ 这是**抗调度抖动**的关键。渲染循环是 Python 轮询(2ms sleep +
-        #   numpy 拷贝), 偶发调度延迟(GC/GIL/系统负载)可达几十毫秒;
-        #   若渲染缓冲只留 30ms, 一次这样的延迟就让它耗尽 → WASAPI 欠载
-        #   (共享模式下它会重复上一小段样本)→ 均匀小爆音。
-        #   实测: render_target=30ms 时录到 13 处/s 跳变;
-        #         放到接近 100ms 后降到 1~2 处/s(仅剩启动瞬间)。
-        #   代价: 端到端延迟增加约 70ms(总延迟 ≈ 100ms 渲染 + 60ms 抖动)。
-        #   抖动缓冲仍独立留在 peer 队列里, 两者互不挤占。
+        # 渲染循环是 Python 轮询(2ms sleep + numpy 拷贝), 偶发调度延迟可达
+        # 几十毫秒; 缓冲放接近 100ms 是抗调度抖动的关键(实测 30ms 时 13 处/s
+        # 跳变, 放到 ~100ms 后只剩启动瞬间)。
         render_target = int(self._ren.buffer_frames) - int(self._ren.rate * 0.005)
         empty_since = None
         while not self._stop.is_set():
@@ -1147,193 +1109,54 @@ class Server:
                                   f"peer水位={level_ms:.0f}ms "
                                   f"空转={getattr(self, '_render_empty_loops', 0)}",
                                   flush=True)
-                # ── 漂移补偿: 前馈为主 + 慢速修正 ──────────────────────
-                #
-                # resampler 语义(已用数值实验确认):
-                #   每个输出帧让读指针前进 ratio 个输入帧, 故
-                #   **输入消耗速率 = 设备输出速率(恒定 48000) × ratio**。
-                #   ratio > 1 -> 消耗输入更快 -> 队列被抽干(水位降);
-                #   ratio < 1 -> 消耗更慢   -> 队列积压  (水位升)。
-                #
-                # ★ 为什么不用纯 PI(曾经的做法, 实测会震荡):
-                #   水位反馈有天然滞后(数据先到队列、再被消耗), 而且水位
-                #   噪声大(±15ms)。用纯 PI 去追它, 增益调小则收敛慢(实测
-                #   起步顶下限 9 秒), 调大则过冲震荡(实测 ratio 在
-                #   0.985↔1.015 满量程摆动, 周期约 6s) —— 而 ratio 就是
-                #   读取速率, 摆动等于音调持续抖动, 听感即"持续小杂音"。
-                #
-                # ★ 正确做法: **直接量出供给速率, 前馈算出所需 ratio**。
-                #   要让队列水位稳定, 输入消耗速率必须等于到达速率:
-                #       48000 × ratio = arrival_rate
-                #   => ratio_ff = arrival_rate / 48000
-                #   这是一步到位的解, 不需要迭代, 也不会震荡。
-                #   再叠加一个**很小的**积分项去消除残余稳态误差(晶振长期
-                #   漂移、到达速率估计偏差), 时间常数取数十秒, 只做慢修正,
-                #   不与水位噪声耦合。
+                # ── 速率匹配 + 水位管理 (v0.5 重做) ───────────────────
+                # ① 速率: 两路长窗(45s)最小二乘斜率估计, 慢速逼近
+                #      ratio = 到达帧率(接收端时钟) / 设备实际消费帧率。
+                #    抖动/突发/窗口边界噪声都被回归平均掉 → 长期只有 ppm 级漂移。
+                # ② 水位: 只在 > 1.5×目标 时做一次交叉淡化滑窗丢弃(带内不动)。
+                #    ratio 不再参与水位控制 —— 旧控制器每轮都在动它才会满量程摆。
+                now_s = time.monotonic()
+                consumed = self._written_total - padding
+                self._render_rate.note(now_s, float(consumed))
                 arrival = peer_buf.arrival_rate if peer_buf else 0.0
-                if arrival > 0:
-                    ratio_ff = arrival / float(self._ren.rate)
-                else:
-                    ratio_ff = 1.0
-                # 慢速修正(带死区): 水位偏差的长时间积累。
-                #   ★ 死区是必需的: 水位本身有 ±15ms 噪声, 若让积分器一直
-                #     追它, 积分会持续累积并在 ±限幅间饱和摆动, 把前馈算好
-                #     的 ratio 也拖着一起来回走(实测周期 15~20s、幅度 ±1.5%)
-                #     —— ratio 就是读取速率, 这种摆动等于音调持续抖动,
-                #     听感即"持续小杂音"。
-                #   死区内完全不动, 只修正真正的长期偏离(晶振漂移)。
-                pi_err = (level_ms - self.jitter_ms) / max(1.0, self.jitter_ms)
-                if abs(pi_err) > RATIO_DEADZONE:
-                    # 超出死区的部分才计入(避免在边界反复触发)
-                    excess = pi_err - (RATIO_DEADZONE if pi_err > 0
-                                       else -RATIO_DEADZONE)
-                    self._ratio_integral += excess * RATIO_KI_SLOW
-                    # ★ 积分权限**收窄到 ±0.2%**: 前馈已经给出了正确的
-                    #   ratio(实测 ratio_ff 稳定在 1.000~1.0015), 积分项只需
-                    #   补偿晶振长期漂移这种慢变残差。若给它 ±1.5% 的全量程
-                    #   (曾如此), 它会在死区边界外持续累积直到饱和, 把前馈
-                    #   算好的值也拖着一起来回走 —— 实测 ratio 在
-                    #   0.985↔1.015 满量程摆动、周期约 12s, 而 ratio 就是
-                    #   读取速率, 这种摆动听感正是"持续小杂音"。
-                    lim = RATIO_TRIM_LIMIT
-                    self._ratio_integral = max(-lim,
-                                               min(lim, self._ratio_integral))
-                want = ratio_ff + self._ratio_integral
-                # ★★★ 比例项(P): 水位超目标就让 ratio 变大 —— 这是
-                #   **唯一不丢音频**的水位控制手段。
-                #
-                #   机制: `pop_aligned` 里 `input_budget = max_frames × ratio`,
-                #   所以 ratio 越大, 本轮从队列**真正取走**的输入帧越多
-                #   (而产出帧数仍受 max_frames 限制) -> 队列水位下降。
-                #   多取的样本被重采样器按比例"压掉"(等价于以略高的
-                #   速率播出), **一个样本都不丢**, 波形连续。
-                #
-                #   ★ 为什么之前我说它"无效": 我在模拟脚本里手动维护
-                #     `rendered` 计数器, 那个模型不准。用**真实 WASAPI**
-                #     实测(tools/verify_ratio_real_wasapi.py, 供给快 2%):
-                #        ratio=1.000 -> 水位峰值 55ms
-                #        ratio=1.008 -> 水位峰值 **20ms**, trim=0, 丢音频 0
-                #     这才是真实行为。
-                #
-                #   权限 0.8%(RATIO_P_MAX): 音调偏移 <1/8 半音, 听不出;
-                #   但每秒可多消化约 8ms 积压, 足以把几十 ms 的超调在
-                #   几秒内拉回目标。
-                if level_ms > self.jitter_ms:
-                    over = min(1.0, (level_ms - self.jitter_ms)
-                               / max(1.0, self.jitter_ms))
-                    want += RATIO_P_MAX * over
-                want = max(ratio_min, min(ratio_max, want))
-                # 平滑逼近(限制单步变化), 避免插值映射突变。
-                # ★ 超调时放宽单步限制: 水位已经偏高, 需要更快响应,
-                #   否则 RATIO_SLEW 的 τ≈2s 会让积压继续增长到触发丢弃。
-                #   稳态仍用细步进(避免相位突变产生可听杂音), 只在
-                #   "明显超目标"时加速逼近 —— 那时用户更在意别爆音,
-                #   而不是 0.8% 的瞬时音调变化。
-                slew = RATIO_SLEW
-                if level_ms > self.jitter_ms * 1.2:
-                    slew = RATIO_SLEW * 8
-                ratio += max(-slew, min(slew, want - ratio))
-                ratio = max(ratio_min, min(ratio_max, ratio))
+                if now_s >= _next_rate_update:
+                    _next_rate_update = now_s + 0.5
+                    _dev_rate = self._render_rate.slope()
+                    if arrival and arrival > 0 and _dev_rate and _dev_rate > 0:
+                        _tgt = arrival / _dev_rate
+                        # 正常应在 1±0.2% 附近; ±0.5% 限幅只防测量异常拉跑音高
+                        _tgt = max(0.995, min(1.005, _tgt))
+                        _step = max(-0.0005, min(0.0005, _tgt - ratio_target))
+                        ratio_target += _step
+                        ratio = ratio_target
                 self.stats["render_ratio"] = round(ratio, 6)
-                self.stats["ratio_ff"] = round(ratio_ff, 6)
+                self.stats["ratio_ff"] = round(ratio, 6)
                 self.stats["arrival_rate"] = round(arrival, 1)
 
-                # ★★★ 水位硬保护: 超过软阈值就**加速排水**, 越线更深才弃帧。
-                #   为什么必须要有它(与积分项互补):
-                #     积分项靠调 ratio 慢慢削水位, 时间常数数十秒; 若失配较大
-                #     或偶发突发(agent 补发/系统卡顿), 水位仍可能摸到上限,
-                #     一旦触顶就只能靠 push() 的丢弃(那是被动的、按包丢,
-                #     且丢在数据流中间 → 听感上就是"突然一段杂音/卡顿")。
-                #
-                #   ★ 2026-10-19 重做(用户实测: "水位设定 60ms 后依然偶尔
-                #     突破 200ms, 并在破 200ms 时出现零碎杂音, 回落后正常"):
-                #     旧方案(240ms 才一次性 trim 回 60ms)有两个问题:
-                #       a) 阈值太高: 水位在 60~240ms 区间完全没人管, 缓慢
-                #          堆积可以一路爬到 200ms+ 才被砍, 用户全程看得到;
-                #       b) 排水速度不够: budget 被钉死在"补满渲染缓冲",
-                #          高水位只能靠积分项以数十秒的时间常数慢慢削,
-                #          削的过程中每轮渲染间隙的突发反复顶高水位。
-                #   ★★★ 最终方案(2026-10-19 第三次修正, 依据用户的关键证据
-                #   "爆音阈值始终紧跟水位上限 300/200/80"):
-                #     噪音不是来自"排水慢", 而是来自**一次性硬切**。
-                #     所以现在只有**一种**控制手段:
-                #       每轮检查水位, 超过软阈值(1.5x 目标)就由
-                #       `trim_to(max_skip_ms=2.0)` 丢一小步(≤2ms),
-                #       见下面紧邻的代码块。
-                #     budget 回到**常规**逻辑(只补渲染缓冲), 不再叠加
-                #     超调量 —— 那会产出一大段 PCM, 放不下的部分被
-                #     WASAPI 截掉, 又是一次硬切。
-                budget = max(0, min(avail, render_target - padding))
-
-                # ★★★ 送进 Resampler 的 max_out 必须 >= 本轮**可产出量**,
-                #   不能直接用 budget(它受 WASAPI 剩余空间限制)。
-                #
-                #   实测根因(diag_sinc_threshold.py + diag_audio_80ms.py):
-                #   水位高时队列里积压了大量待播数据, 但 WASAPI 渲染缓冲
-                #   已接近满(render_target - padding ≈ 0), 于是 budget 很小。
-                #   `Resampler.process(max_out=小)` 就把 out_n 卡住 ->
-                #   每轮消费的输入帧远少于队列里的量 -> `_pos` 推进极慢 ->
-                #   **抽头窗口始终贴着缓冲末端** -> 越来越多抽头被零填充 ->
-                #   波形被截断成宽带噪声(听感: 微小沙沙声)。
-                #   这**正好**解释用户观察到的 "水位超过 ~80ms 就出现杂音":
-                #   水位越高, 积压越多, 末端截断比例越大。
-                #
-                # ★ 排水预算: 不要"超调就一次猛灌", 那会产出一大段 PCM,
-                #   而 WASAPI 放不下的部分会被截掉 = 又一次硬切。
-                #   水位控制统一交给上面的 **trim_to 小步滑窗**, 这里只做
-                #   常规的"补满渲染缓冲"。
-                pop_budget = max(budget, 0)
-                # ★★★ 水位控制: **持续小步滑窗**, 不是"越限就大砍一刀"。
-                #
-                #   用户提供的决定性证据: "起初水位会持续增长到 390ms,
-                #   并在超过 300ms 时出现爆音; 后来限制到 240ms, 就超过
-                #   200ms 出现爆音; 现在限制到 85, 于是超过 80ms 出现爆音。"
-                #   —— **爆音阈值始终紧跟水位上限**, 证明噪音来自"执行
-                #   上限的机制", 而非重采样或积压。
-                #
-                #   旧机制: `level > max_level_ms()` 时调 trim_to(一次性
-                #   削到 target)。事件稀疏但每次都是**几十毫秒的硬切**,
-                #   听感 = 爆音, 且频率正比于"越过上限的频率"。
-                #
-                #   新机制: 每轮都检查, 只要高于**软阈值**就丢一小步
-                #   (max_skip_ms=2ms, 由 trim_to 内部限幅)。断口极小,
-                #   且因为每轮都在做, 水位被稳定压住而不是反复冲高。
-                #
-                #   软阈值取 **1.15x 目标**(60ms -> 69ms): 让超调在很小的
-                #   幅度就被削掉, 而不是等到 90/240ms。削得越早, 每次要削
-                #   的量越小, 断口越不明显; 且水位不会呈现"缓慢爬升-突然
-                #   掉落"的锯齿, 听感更稳定。
-                # ★ 软阈值取 **1.8× 目标**(60ms -> 108ms)。
-                #   曾试过放宽到 3.0× 以减少"丢样本造成的咔哒", 但实测
-                #   (纯音 20s)水位会一路涨到 180ms 并卡住: 前馈项在低到达率
-                #   读数下把 ratio 压向 0.985(消耗更慢), 形成正反馈。
-                #   所以维持 1.8×, 让削波及时把水位压回目标。
-                soft_ms = self.jitter_ms * 1.8
-                # ★★★ 启动宽限: **还没测出到达率之前不许削波**。
-                #   削波(trim_to)是丢真实样本 -> 每丢一次就是一声爆音。
-                #   刚连接时前馈尚未收敛(见 audio.note_packet 的说明),
-                #   水位会短暂冲高; 此时若立刻开削, 用户听到的就是
-                #   "刚连上一直爆音, 过一会儿自己好"。
-                #   等 arrival_rate 有读数(说明前馈已接管)且过了启动宽限
-                #   时间, 再允许削波 —— 削波是丢样本, 早期触发必然被听见。
-                _warmup = time.monotonic() - self._start_mono < self.TRIM_WARMUP_S
-                if (peer_buf is not None and level_ms > soft_ms
-                        and arrival > 0 and not _warmup):
-                    # ★ max_skip_ms = **0.5ms**(24 帧): 断口小到接近
-                    #   听不见(0.5ms 的接缝在 1kHz 音上约半个周期,
-                    #   听感是极轻的"沙"); 同时每轮都削, 每秒最多
-                    #   500×0.5 = 250ms, 足以压住任何实际积压速率。
-                    dropped_frames = peer_buf.trim_to(
-                        target_ms=self.jitter_ms, max_skip_ms=0.5) \
-                        if hasattr(peer_buf, "trim_to") else 0
+                # ★ 水位带管理: 超过 1.5×目标 → 线性交叉淡化"滑窗丢弃"。
+                #   旧实现每轮按水位调 ratio(P+积分) + 0.5ms 硬切 trim;
+                #   前者是振荡的能源, 后者每次都是采样台阶(可听的沙)。
+                high_ms = self.jitter_ms * LEVEL_HIGH_FACTOR
+                _hard_ms = self.max_level_ms()
+                if (peer_buf is not None and level_ms > high_ms
+                        and (now_s >= self._next_level_fix
+                             or level_ms > _hard_ms)):
+                    excess_ms = level_ms - self.jitter_ms
+                    # 硬兜底(> max_level_ms, 默认 240ms, 只在真失控时):
+                    # 允许一次多丢些(≤100ms), 仍走交叉淡化保证无缝
+                    _cap = 100.0 if level_ms > _hard_ms else DROP_MS_MAX
+                    drop_frames = int(min(excess_ms, _cap)
+                                      * self._ren.rate / 1000)
+                    xfade_frames = int(XFADE_MS * self._ren.rate / 1000)
+                    dropped_frames = peer_buf.crossfade_drop(drop_frames,
+                                                             xfade_frames)
                     if dropped_frames:
                         self.stats["level_trims"] = \
                             self.stats.get("level_trims", 0) + 1
                         self.stats["trimmed_frames"] = \
                             self.stats.get("trimmed_frames", 0) + dropped_frames
-                        # 削完之后队列变短, 下一轮的 level 会自然变小,
-                        # 这里不再重复计算(避免同一轮内连削)。
                         level_ms = peer_buf.buffered_ms()
+                        self._next_level_fix = now_s + LEVEL_FIX_COOLDOWN_S
 
                 # ★ 写入预算 = 只把渲染缓冲补到 render_target, **不是**填满它。
                 #   曾直接用 avail: 第一轮就把攒下的水位全部灌进 WASAPI,
@@ -1346,6 +1169,9 @@ class Server:
                 #   重采样器饥饿"并不成立 —— 真正的问题在 Resampler 内部
                 #   对 max_out 的处理(已单独修复, 见 audio.Resampler.process)。
                 #   这里保持原逻辑, 不引入不必要的风险。
+
+                budget = max(0, min(avail, render_target - padding))
+                pop_budget = max(budget, 0)
 
                 peer = None
                 if peer_buf is not None and pop_budget > 0:
@@ -1417,9 +1243,10 @@ class Server:
                         s_out = self._fader.push(silent) \
                             if self._fader is not None else silent
                         if s_out:
+                            _nw = self._ren.write(s_out)
                             self.stats["silence_frames"] = \
-                                self.stats.get("silence_frames", 0) + \
-                                self._ren.write(s_out)
+                                self.stats.get("silence_frames", 0) + _nw
+                            self._written_total += _nw
                 time.sleep(0.004)
                 continue
 
@@ -1432,6 +1259,7 @@ class Server:
             if shaped:
                 written = self._ren.write(shaped)
                 self.stats["rendered_frames"] += written
+                self._written_total += written
             time.sleep(0.002)
 
             # ★★★ 周期性诊断快照(每 5 秒一行) —— 排障必须靠数据, 不能猜。
