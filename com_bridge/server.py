@@ -2252,31 +2252,46 @@ class Server:
             pass
 
     def _spawn_return_verify(self, ex: int, ey: int) -> None:
-        """0.5.9 诊断: 回程定位后**忙等精确采样**光标, 追踪落点何时(没)生效。
+        """0.5.11 诊断+试验: 落点没落上就重试注入, 并记录当时的 hider 状态。
 
-        0.5.8 的 +60ms/+260ms 两次采样证明: 慢速回程没问题, 快速回程时
-        光标几乎停在**进入点**高度 —— 但 60ms 内手掌余速也能把光标带很远,
-        分不清「注入没生效」还是「生效了又被手带飞」。这里把采样加密到
-        +3/+10/+30/+100/+300ms(忙等, 不受系统 15ms 定时粒度影响):
-        若 +3ms 就已偏 -> 注入(或紧随的基准定位)当场被覆盖; 若 +3ms 对
-        而后偏 -> 是落点之后被物理移动带走的。
+        0.5.10 实证: 快速回程时 `回程定位` 与 `基准定位` 的 SendInput 都返回
+        n=1(系统接受了), 但 +3ms 光标 y 还在进入点 —— 注入被忽略/被撤销。
+        两个问题现在一起测:
+          ① +3ms 时 hider 是否还处于"显示中"(hidden=True) —— 0.5.10 只在
+             +300ms 查过(恒 False), 没看当时状态;
+          ② 若 +3ms 没落上, 每 6ms 重试一次 move_absolute(期望落点), 最多
+             5 次, 看哪次能落上(→ 说明是短暂的阻挡, 重试即可补偿, 顺带变成
+             修复)。
         """
         def _run():
             t0 = time.perf_counter()
-            samples = []
-            times = []
-            for at in (0.003, 0.010, 0.030, 0.100, 0.300):
-                while time.perf_counter() - t0 < at:
+
+            def wait_until(t: float) -> None:
+                while time.perf_counter() - t0 < t:
                     time.sleep(0.0005)
-                times.append(round((time.perf_counter() - t0) * 1000.0, 1))
+
+            wait_until(0.003)
+            s0 = get_cursor_pos()
+            hid = getattr(self._hider, "hidden", None)
+            ok0 = abs(s0[0] - ex) <= 40 and abs(s0[1] - ey) <= 40
+            retries: list[tuple[int, int]] = []
+            if not ok0:
+                for i in range(5):
+                    wait_until(0.004 + 0.006 * i)
+                    InputInjector.move_absolute(ex, ey)
+                    time.sleep(0.001)
+                    rs = get_cursor_pos()
+                    retries.append(rs)
+                    if abs(rs[0] - ex) <= 40 and abs(rs[1] - ey) <= 40:
+                        break
+            samples = []
+            for at in (0.030, 0.100, 0.300):
+                wait_until(at)
                 samples.append(get_cursor_pos())
-            h = getattr(self._hider, "hidden", None)
-            bad = abs(samples[0][0] - ex) > 40 or abs(samples[0][1] - ey) > 40
-            print(f"[server] 回程落点核对 期望=({ex},{ey}) "
-                  f"+3={samples[0]} +10={samples[1]} +30={samples[2]} "
-                  f"+100={samples[3]} +300={samples[4]} "
-                  f"t={times} hider_shown={h} "
-                  f"{'!! 偏差' if bad else 'OK'}", flush=True)
+            print(f"[server] 回程落点核对 期望=({ex},{ey}) +3={s0} "
+                  f"hider_shown3={hid} retries={retries} "
+                  f"+30={samples[0]} +100={samples[1]} +300={samples[2]} "
+                  f"{'OK' if ok0 else '!! 偏差'}", flush=True)
         threading.Thread(target=_run, daemon=True,
                          name="ReturnVerify").start()
 

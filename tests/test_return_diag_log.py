@@ -42,4 +42,4 @@ def test_server_spawns_return_verify_after_placement():
     src = inspect.getsource(server_mod.Server._on_return_event)
     assert "_spawn_return_verify(px, py)" in src
     v = inspect.getsource(server_mod.Server._spawn_return_verify)
-    assert "+3=" in v and "+300=" in v and "hider_shown=" in v
+    assert "+3=" in v and "hider_shown3=" in v and "retries=" in v
