@@ -224,6 +224,15 @@ python -m com_bridge.loopback_test --seconds 12 --tone-hz 440
     * 根因: `ControlServer` 是**单客户端**, 且 `accept` 与 `_serve` 在同一个线程。网络路径/NAT 变化后旧连接**半开**(对端不再发包但没发 FIN), `_serve` 的读循环把 `socket.timeout` 直接 `continue` → recv 永远超时循环、accept 永远轮不到; 监听 socket 仍在(Get-NetTCPConnection 显示 Listen)但新连接只进 backlog(1)无人接手 → agent 重连 SYN 超时。另外 `_serve` 的异常(如 SYNCREPLY 的 `sendall` 原本未包 try)会直接杀死 accept 线程。
     * 修法: ① `ControlServer.IDLE_TIMEOUT_S = 15.0`(agent 每 5s 一次 SYNC, 3 次没来必然已死), 读超时分支检查 `time.monotonic() - last_rx >= IDLE_TIMEOUT_S` 就 break、关会话回到 accept; 读超时取 `min(10.0, IDLE_TIMEOUT_S)` 兼作检查节拍。② `run()` 里 `_serve(conn)` 包 `except Exception: pass`(单会话任何异常不得杀死 accept 循环)。③ SYNCREPLY 的 `sendall` 包 `try/except OSError`。
     * 回归锁: `tests/test_control_idle.py`(常量量级 / 半开连接清掉后新客户端能连上并对时 / 三处源码守卫)。
+46. **「管理员自启」拆成「开机自启」+「管理员权限」两个独立开关**(2026-12-16 用户要求)。
+    * 0.4.12 把两件事捆成一项「管理员自启」(最高权限登录任务): 隐含"登录自启"且与普通自启互斥(开它关普通、开普通被拒)。用户要求拆开: 「开机自启」管"登录时是否自动启动", 「管理员权限」管"程序是否以管理员身份运行", 两个都能独立开关、自由组合。
+    * 状态模型: **管理员权限** = 最高权限登录任务 `ComBridgeElevatedAutostart` **存在**(`task_exists()`); **开机自启** = 管理员权限开着时任务 **启用/禁用**, 否则 HKCU Run 值在/不在。
+    * 组合效果: 关/关=手动普通; 开/关=登录普通静默自启(HKCU Run); 关/开=不自启, `elevated.relaunch_elevated()` 用一次 UAC 以管理员身份重启(gui.main 在单实例前调用, 仅非 `--autostart` 路径); 开/开=登录管理员静默自启(任务启用)。
+    * 状态搬运(不能破坏用户的自启选择): `_do_install_admin()`: 先读 HKCU Run -> 注册任务 `enabled=was_auto`(没开自启就注册后立刻 `Disable-ScheduledTask`), 开着则 `autostart.delete_run_value()` 只删 Run 值(**不能**走以前"顺手清理旧任务"的代码 —— 那个任务现在是管理员权限本身, 已删)。`_do_uninstall_admin()`: 先看 `task_enabled()` -> 启用过则卸载后 `autostart.enable()` 还原普通自启。
+    * `_do_set_enabled()`: 「开机自启」在管理员权限下的实现(Enable/Disable-ScheduledTask, 需管理员 —— 正常情况 GUI 已提权, 未提权时提示重启)。`task_enabled()`: PowerShell 读 `State` 枚举名(Ready/Running=启用, Disabled=禁用), 与系统语言无关(schtasks 文本在中文系统是本地化的)。
+    * 文案: 标题「管理员权限」; 副标题按 `is_elevated()` 分"正以管理员身份运行" / "下次启动起以管理员身份运行（当前进程仍是普通权限）"; collect_status/agent 日志里的「管理员自启」统一改「管理员权限」。
+    * ★ 发现: `tests/test_elevated.py::test_child_writes_result_file` 原本**真的**调用 `_run_elevated_child("install")` —— 在提权 ssh 会话里跑 pytest 会把系统上的真实任务重注册成源码兜底形态(`python -m com_bridge.gui --autostart`), 这正是 14:24 桌面任务被"改回 python"的真凶! 已改为 monkeypatch `_do_install_admin`。
+    * 回归锁: `tests/test_admin_permission_split.py`(10 项)、`tests/test_uipi.py` 管理员段按新模型改写。
 
 
 ### 开机自启(静默, 不需要管理员)

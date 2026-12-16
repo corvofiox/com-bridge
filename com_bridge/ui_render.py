@@ -308,7 +308,7 @@ def _draw_icon(d: ImageDraw.ImageDraw, kind: str, box, color, wid: int) -> None:
                 (x1 - s * 0.12, cy),
                 (x1 - s * 0.36, cy + s * 0.20)], fill=c, width=wid,
                joint="curve")
-    elif kind == "shield":                     # 盾牌(管理员自启/提权)
+    elif kind == "shield":                     # 盾牌(管理员权限/提权)
         top = (cx, y0 + s * 0.08)
         r_sh = (x1 - s * 0.12, cy + s * 0.04)
         l_sh = (x0 + s * 0.12, cy + s * 0.04)

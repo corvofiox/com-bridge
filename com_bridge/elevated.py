@@ -121,7 +121,7 @@ def _run_elevated_child(mode: str, tag: str = "") -> int:
           环境变量传不过去, 所以必须走命令行。)
     """
     try:
-        rc = _do_register() if mode == "install" else _do_unregister()
+        rc = _do_install_admin() if mode == "install" else _do_uninstall_admin()
         # 状态已变 -> 清掉查询缓存, 否则界面显示的仍是旧状态
         invalidate_task_cache()
         if tag:
@@ -275,10 +275,14 @@ def _full_user(env: dict | None = None) -> str:
     return f"{dom}\\{user}" if dom and user else user
 
 
-def _do_register() -> int:
-    exe, exe_args = _exe_path()
-    full_user = _full_user()
-    # PowerShell 里路径可能带引号(源码场景), 直接内插进脚本
+def _register_script(exe: str, exe_args: str, full_user: str,
+                     enabled: bool = True) -> str:
+    """注册登录任务的 PowerShell 脚本(纯函数, 便于单测)。
+
+    ★ enabled=False: 注册完**立刻禁用** —— 对应「管理员权限=开、开机自启=关」:
+      这个任务只用来让程序以管理员身份运行(手动启动时按需提权), 不许它
+      自己在登录时把程序拉起来。
+    """
     script = (
         f"$ErrorActionPreference='Stop';"
         f"try {{ Unregister-ScheduledTask -TaskName {_ps_quote(TASK_NAME)} "
@@ -294,9 +298,17 @@ def _do_register() -> int:
         f"-ExecutionTimeLimit (New-TimeSpan -Seconds 0);"
         f"Register-ScheduledTask -TaskName {_ps_quote(TASK_NAME)} "
         f"-Action $a -Trigger $t -Principal $p -Settings $s | Out-Null;"
-        f"exit 0"
     )
-    return _powershell(script)
+    if not enabled:
+        script += (f"Disable-ScheduledTask -TaskName {_ps_quote(TASK_NAME)} "
+                   f"| Out-Null;")
+    return script + "exit 0"
+
+
+def _do_register(enabled: bool = True) -> int:
+    exe, exe_args = _exe_path()
+    full_user = _full_user()
+    return _powershell(_register_script(exe, exe_args, full_user, enabled))
 
 
 def _do_unregister() -> int:
@@ -308,20 +320,147 @@ def _do_unregister() -> int:
     return _powershell(script)
 
 
+def _do_set_enabled(enabled: bool) -> int:
+    """启用/禁用登录任务 —— 「开机自启」开关在管理员权限下的实现(需管理员)。"""
+    verb = "Enable-ScheduledTask" if enabled else "Disable-ScheduledTask"
+    return _powershell(
+        f"$ErrorActionPreference='Stop'; "
+        f"{verb} -TaskName {_ps_quote(TASK_NAME)} | Out-Null; exit 0")
+
+
+def task_enabled() -> bool | None:
+    """登录任务是否存在且处于**启用**状态(None = 不存在/查不到)。
+
+    ★ 用 PowerShell 读 `State` 枚举名(Ready/Running/Disabled): 与系统语言
+      无关; 中文 Windows 上 schtasks 的文本是本地化的("已禁用"), 不能硬解析。
+    ★ 会起子进程(~0.5s) —— **只在后台线程/提权子进程里调**。
+    """
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             f"$t = Get-ScheduledTask -TaskName {_ps_quote(TASK_NAME)} "
+             f"-ErrorAction SilentlyContinue; "
+             f"if ($t) {{ $t.State }} else {{ 'MISSING' }}"],
+            capture_output=True, timeout=6,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    out = r.stdout.decode("utf-8", "replace").strip()
+    if out in ("Ready", "Running", "Queued"):
+        return True
+    if out == "Disabled":
+        return False
+    return None
+
+
+def _do_install_admin() -> int:
+    """「管理员权限」开: 注册最高权限登录任务, 并**保持原来的开机自启状态**。
+
+    * 原来开着普通自启(HKCU Run) -> 任务保持启用 + 删掉 Run 值(登录后由
+      最高权限任务拉起, 天生是管理员);
+    * 原来没开自启 -> 任务注册后立刻禁用(只要管理员权限, 不自动启动;
+      手动启动时由 relaunch_elevated() 用一次 UAC 以管理员身份重启自己)。
+    """
+    was_auto = False
+    try:
+        from . import autostart
+        was_auto = autostart.is_enabled()
+    except Exception:  # noqa: BLE001
+        was_auto = False
+    rc = _do_register(enabled=was_auto)
+    if rc == 0 and was_auto:
+        try:
+            from . import autostart
+            # ★ 只删 Run 值, 绝不能走 autostart.disable() 那类会顺带动
+            #   任务的东西 —— 这个任务正是我们刚注册的「管理员权限」。
+            autostart.delete_run_value()
+        except Exception:  # noqa: BLE001
+            pass
+    return rc
+
+
+def _do_uninstall_admin() -> int:
+    """「管理员权限」关: 移除登录任务, 并把原来的开机自启状态还原回去。
+
+    任务启用着 = 之前「开机自启」是开的 -> 卸载后恢复普通自启(HKCU Run);
+    任务禁用着 = 之前没开自启 -> 什么都不用补。
+    """
+    was_auto = task_enabled()
+    rc = _do_unregister()
+    if rc == 0 and was_auto:
+        try:
+            from . import autostart
+            autostart.enable()
+        except Exception:  # noqa: BLE001
+            pass
+    return rc
+
+
 # ---------------------------------------------------------------- 父进程侧
 
+def _shell_runas(exe: str, params: str, nshow: int = 0) -> tuple[bool, int]:
+    """用 ShellExecuteExW(verb=runas) 以管理员身份拉起 exe。
+
+    返回 (成功, 错误码)。错误码 1223/5 = 用户取消 UAC / 拒绝访问。
+    """
+    SEE_MASK_NOCLOSEPROCESS = 0x40
+
+    class SHELLEXECUTEINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", ctypes.c_uint), ("fMask", ctypes.c_uint),
+            ("hwnd", ctypes.c_void_p), ("lpVerb", ctypes.c_wchar_p),
+            ("lpFile", ctypes.c_wchar_p), ("lpParameters", ctypes.c_wchar_p),
+            ("lpDirectory", ctypes.c_wchar_p), ("nShow", ctypes.c_int),
+            ("hInstApp", ctypes.c_void_p), ("lpIDList", ctypes.c_void_p),
+            ("lpClass", ctypes.c_wchar_p), ("hkeyClass", ctypes.c_void_p),
+            ("dwHotKey", ctypes.c_uint), ("hIconOrMonitor", ctypes.c_void_p),
+            ("hProcess", ctypes.c_void_p),
+        ]
+
+    sei = SHELLEXECUTEINFOW()
+    sei.cbSize = ctypes.sizeof(SHELLEXECUTEINFOW)
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS
+    sei.lpVerb = "runas"
+    sei.lpFile = exe
+    sei.lpParameters = params
+    sei.nShow = nshow        # 0=SW_HIDE(子进程只做注册), 1=SW_SHOWNORMAL
+    shell32 = ctypes.windll.shell32
+    if not shell32.ShellExecuteExW(ctypes.byref(sei)):
+        return False, int(ctypes.get_last_error())
+    return True, 0
+
+
+def relaunch_elevated() -> bool:
+    """以管理员身份重新拉起自己(手动启动且「管理员权限」开着时用)。
+
+    ★ 登录自启那条路本来就是最高权限任务直接拉起, 不会走到这里; 这里只
+      服务「管理员权限=开、开机自启=关」时的手动双击: 普通权限进程用一次
+      UAC 把以管理员身份的自己拉起来, 然后**当前进程立即退出**。
+    返回 True = 已拉起(调用方应 return); False = 用户取消/失败(继续普通权限)。
+    """
+    if getattr(sys, "frozen", False):
+        exe = os.path.abspath(sys.executable)
+        params = ""                     # launch_gui 直接进 gui, 不带静默标志
+    else:
+        exe = sys.executable
+        params = "-m com_bridge.gui"
+    ok, _err = _shell_runas(exe, params, nshow=1)
+    return bool(ok)
+
+
 def request_elevated(mode: str) -> tuple[bool, str]:
-    """GUI 调用: 提权执行安装/卸载, 等待结果。
+    """GUI 调用: 以管理员身份执行「管理员权限」开关的注册/卸载, 等待结果。
 
     返回 (成功与否, 给用户看的消息)。用户拒绝 UAC 时返回明确提示。
-    mode: "install" | "uninstall"
+    mode: "install"(开) | "uninstall"(关)
     """
     if is_elevated():
-        # 已提权(比如本就由任务拉起): 直接执行, 不再弹 UAC
-        rc = (_do_register() if mode == "install" else _do_unregister())
+        # 已提权(比如本就由最高权限任务拉起): 直接执行, 不再弹 UAC
+        rc = (_do_install_admin() if mode == "install"
+              else _do_uninstall_admin())
         if rc == 0:
-            return True, ("已注册管理员自启(本次进程已是管理员, 未弹窗)"
-                          if mode == "install" else "已移除管理员自启")
+            return True, ("已开启管理员权限(本次进程已是管理员, 未弹窗)"
+                          if mode == "install" else "已关闭管理员权限")
         return False, f"操作失败(退出码 {rc})"
 
     tag = f"{mode}_{int(time.time() * 1000) & 0xFFFFFF}"
@@ -337,28 +476,8 @@ def request_elevated(mode: str) -> tuple[bool, str]:
     exe = sys.executable if getattr(sys, "frozen", False) \
         else os.path.abspath(sys.argv[0] if sys.argv[0] else sys.executable)
     params = f'--elevated-child {mode} --elevated-tag {tag}'
-    SEE_MASK_NOCLOSEPROCESS = 0x40
-    class SHELLEXECUTEINFOW(ctypes.Structure):
-        _fields_ = [
-            ("cbSize", ctypes.c_uint), ("fMask", ctypes.c_uint),
-            ("hwnd", ctypes.c_void_p), ("lpVerb", ctypes.c_wchar_p),
-            ("lpFile", ctypes.c_wchar_p), ("lpParameters", ctypes.c_wchar_p),
-            ("lpDirectory", ctypes.c_wchar_p), ("nShow", ctypes.c_int),
-            ("hInstApp", ctypes.c_void_p), ("lpIDList", ctypes.c_void_p),
-            ("lpClass", ctypes.c_wchar_p), ("hkeyClass", ctypes.c_void_p),
-            ("dwHotKey", ctypes.c_uint), ("hIconOrMonitor", ctypes.c_void_p),
-            ("hProcess", ctypes.c_void_p),
-        ]
-    sei = SHELLEXECUTEINFOW()
-    sei.cbSize = ctypes.sizeof(SHELLEXECUTEINFOW)
-    sei.fMask = SEE_MASK_NOCLOSEPROCESS
-    sei.lpVerb = "runas"
-    sei.lpFile = exe
-    sei.lpParameters = params
-    sei.nShow = 0            # SW_HIDE: 子进程只做注册然后退出, 不闪窗
-    shell32 = ctypes.windll.shell32
-    if not shell32.ShellExecuteExW(ctypes.byref(sei)):
-        err = ctypes.get_last_error()
+    ok, err = _shell_runas(exe, params, nshow=0)
+    if not ok:
         if err in (1223, 5):   # ERROR_CANCELLED / ACCESS_DENIED
             return False, "已取消(未授予管理员权限)"
         return False, f"提权请求失败(错误 {err})"
@@ -410,8 +529,9 @@ def request_elevated(mode: str) -> tuple[bool, str]:
                     if detail:
                         msg += f" (系统信息: {detail})"
                     return False, msg
-                return True, ("已注册管理员自启(每次登录自动以最高权限启动)"
-                              if mode == "install" else "已移除管理员自启")
+                return True, ("已开启管理员权限 —— 之后启动将以管理员身份运行"
+                              if mode == "install"
+                              else "已关闭管理员权限 —— 之后启动以普通权限运行")
             if content.startswith("error"):
                 return False, f"注册失败: {content[6:]}"
             return False, f"结果异常: {content}"

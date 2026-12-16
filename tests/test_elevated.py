@@ -26,8 +26,14 @@ def test_result_channel_via_command_line():
     assert "COMBRIDGE_ELEV" not in src, "不得再用环境变量传 tag"
 
 
-def test_child_writes_result_file():
-    """子进程必须写结果文件(父进程判定的唯一通道)。"""
+def test_child_writes_result_file(monkeypatch):
+    """子进程必须写结果文件(父进程判定的唯一通道)。
+
+    ★ 必须 mock 掉真实注册: 之前在提权 ssh 里跑 pytest 时, 这里会**真的**
+      改写系统的 ComBridgeElevatedAutostart 任务(源码树里 dist/exe 不存在
+      -> 被登记成 python -m com_bridge.gui), 直接把正在用的任务搞坏。
+    """
+    monkeypatch.setattr(elevated, "_do_install_admin", lambda: 0)
     rc = elevated._run_elevated_child("install", "pytest_tag")
     p = elevated._result_path("pytest_tag")
     assert os.path.exists(p), "子进程没写结果文件 -> 父进程永远超时"

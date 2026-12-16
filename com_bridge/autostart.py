@@ -25,12 +25,17 @@ HKCU Run 启动的进程是**普通权限**, 不是"最高权限"。
 唯一受限场景: 需要吞掉**其他提权窗口**的按键时可能被 UIPI 拦。
 若确有此需求, 可手动用管理员身份运行本程序(或沿用旧计划任务)。
 
-## 与旧计划任务的关系
-旧版本注册过 `ComBridgeElevatedAutostart` 计划任务。若它仍存在,
-登录时会与 Run 项**同时启动**, 产生两个进程 —— 但本项目有**单实例
-互斥**(single_instance), 第二个会立刻退出并唤起第一个, 因此不会
-出现双开问题。若想彻底清掉旧任务, 需要一次管理员权限(本模块会
-在**已提权时**顺手清理, 未提权则静默跳过)。
+## 与计划任务(「管理员权限」)的关系 (0.4.14 起)
+
+`ComBridgeElevatedAutostart` 这个最高权限登录任务现在是**独立的「管理员权限」
+开关**的载体(见 elevated.py) —— 它存在 = 管理员权限开; 它启用 = 在管理员权限
+的前提下登录自启。本模块只管**普通权限的 HKCU Run** 自启:
+
+  管理员权限 关 : 开机自启 on/off = 本模块的 HKCU Run 值在/不在;
+  管理员权限 开 : 开机自启 on/off = 那个任务的 启用/禁用 (elevated._do_set_enabled)。
+
+两者切换时由 elevated 负责把状态互相转换, 本模块不碰计划任务(以前"顺手清理旧
+任务"的副作用代码已删: 那个任务已经不再是「旧版残留」, 而是管理员权限本身)。
 """
 from __future__ import annotations
 
@@ -48,9 +53,6 @@ VALUE_NAME = "ComBridge"
 #   带它启动时 GUI 只创建托盘图标 + 自动拉起上次的角色, **不显示主窗口**
 #   (用户从托盘左键/双击即可随时把窗口调出来)。
 AUTOSTART_FLAG = "--autostart"
-
-# 旧计划任务名(仅用于检测/顺手清理)
-LEGACY_TASK = "ComBridgeElevatedAutostart"
 
 
 def _exe_command() -> str:
@@ -156,16 +158,7 @@ def enable() -> tuple[bool, str]:
             winreg.SetValueEx(k, VALUE_NAME, 0, winreg.REG_SZ, cmd)
     except OSError as exc:
         return False, f"写入注册表失败: {exc}"
-
-    # 顺手清理旧计划任务(仅在已提权时能做, 未提权静默跳过)
-    cleaned = _try_remove_legacy_task()
-    msg = "已启用开机自启(静默启动, 无需管理员)"
-    if cleaned:
-        msg += "; 已清理旧版计划任务"
-    elif _legacy_task_exists():
-        msg += ("; 检测到旧版计划任务仍存在, 它需要管理员权限才能移除,"
-                " 但不影响使用(单实例互斥会阻止双开)")
-    return True, msg
+    return True, "已启用开机自启(静默启动, 无需管理员)"
 
 
 def disable() -> tuple[bool, str]:
@@ -181,38 +174,24 @@ def disable() -> tuple[bool, str]:
         pass
     except OSError as exc:
         return False, f"删除注册表项失败: {exc}"
-
-    cleaned = _try_remove_legacy_task()
-    msg = "已关闭开机自启"
-    if cleaned:
-        msg += "; 已清理旧版计划任务"
-    elif _legacy_task_exists():
-        msg += ("; 旧版计划任务仍在(需管理员权限移除),"
-                " 它会在登录时启动本程序")
-    return True, msg
+    return True, "已关闭开机自启"
 
 
-def _legacy_task_exists() -> bool:
-    """旧计划任务是否还存在(只查询, 不需要权限)。"""
+def delete_run_value() -> bool:
+    """只删 HKCU Run 里的 `ComBridge` 值(不动任何计划任务)。返回是否删掉了。
+
+    ★ 给「管理员权限」开关用: 打开管理员权限时登录自启改由最高权限计划任务
+      接手(见 elevated._do_install_admin), 这里只负责把普通自启的 Run 值清掉。
+      不能调 disable() 之外的清理逻辑 —— 那个任务现在就是「管理员权限」本身。
+    """
     try:
-        from . import elevated
-        return bool(elevated.task_exists(force=True))
-    except Exception:  # noqa: BLE001
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
+                            winreg.KEY_SET_VALUE) as k:
+            winreg.DeleteValue(k, VALUE_NAME)
+            return True
+    except FileNotFoundError:
         return False
-
-
-def _try_remove_legacy_task() -> bool:
-    """已提权时顺手删除旧计划任务; 未提权直接跳过(不弹窗、不报错)。"""
-    try:
-        from . import elevated
-        if not elevated.is_elevated():
-            return False
-        if not elevated.task_exists(force=True):
-            return False
-        rc = elevated._do_unregister()
-        elevated.invalidate_task_cache()
-        return rc == 0
-    except Exception:  # noqa: BLE001
+    except OSError:
         return False
 
 

@@ -2026,7 +2026,7 @@ class Server:
                          if elevated else
                          "         处置: 二选一 ——\n"
                          "           a) 以管理员运行 Com Bridge"
-                         "(GUI 里点「管理员自启…」)\n"
+                         "(GUI 里点「管理员权限…」)\n"
                          "           b) 停掉 Deskflow 服务(管理员):\n"
                          "              Stop-Service Deskflow\n"
                          "              Set-Service Deskflow "

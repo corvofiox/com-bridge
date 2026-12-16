@@ -441,11 +441,11 @@ class Agent:
         enable_high_res_timer()
         # ★ UIPI 提示(未提权时说一次): 前台是提权窗口(任务管理器 /
         #   ThrottleStop 等)时, 普通权限进程的注入会被系统静默丢弃。
-        #   见 uipi.py。提权运行或开启「管理员自启」即可解决。
+        #   见 uipi.py。提权运行或开启「管理员权限」即可解决。
         if not self._uipi.self_elevated:
             print("[agent] 本进程为普通权限(未提权): 前台若是任务管理器/"
                   "ThrottleStop 等提权窗口, 注入会被系统 UIPI 拦截(鼠标失灵)。"
-                  "以管理员身份运行或开启「管理员自启」可解决", flush=True)
+                  "以管理员身份运行或开启「管理员权限」可解决", flush=True)
         # ★★ 冷启动: 主电脑可能还没起来 —— 这里**等待**而不是报错。
         #   两台机器都开机自启时, 副机几乎总是先到; 旧实现第一次连不上就
         #   raise, 用户看到"启动失败"必须手点一次(用户 2026-10-21 实测报告)。
@@ -1076,7 +1076,7 @@ class Agent:
                 print(f"[agent] !! 前台是提权窗口({exe or '?'}) —— 本进程未提权, "
                       f"注入会被系统 UIPI 静默拦截(鼠标/键盘无响应)。"
                       f"解决: 以管理员身份运行 Com Bridge, 或在界面里开启"
-                      f"「管理员自启」", flush=True)
+                      f"「管理员权限」", flush=True)
         elif self._uipi_logged_exe:
             self._uipi_logged_exe = ""
             self._uipi_exe_name = ""

@@ -165,17 +165,26 @@ def test_collect_status_elevated_agent_is_green():
     assert level == 1 and "管理员" in text
 
 
-# ---------------------------------------------------------------- 管理员自启开关
+# ---------------------------------------------------------------- 管理员权限开关
 
-def test_build_has_admin_autostart_row():
+def test_build_has_admin_row():
     from com_bridge.gui import ComBridgeGui
     src = inspect.getsource(ComBridgeGui._build)
-    assert "管理员自启" in src
+    assert "管理员权限" in src
     assert "_on_admin_autostart_switch" in src
     assert "shield" in src
 
 
-def test_admin_autostart_uses_elevated_flow_and_refreshes():
+def test_build_has_independent_autostart_and_admin_rows():
+    """「开机自启」与「管理员权限」必须是两个独立开关(0.4.14 拆分)。"""
+    from com_bridge.gui import ComBridgeGui
+    src = inspect.getsource(ComBridgeGui._build)
+    assert "开机自启" in src and "管理员权限" in src
+    assert "self._elev_sw" in src and "self._admin_sw" in src
+    assert "_on_autostart_switch" in src and "_on_admin_autostart_switch" in src
+
+
+def test_admin_toggle_uses_elevated_flow_and_refreshes():
     from com_bridge.gui import ComBridgeGui
     src = inspect.getsource(ComBridgeGui._on_admin_autostart_switch)
     assert "request_elevated" in src
@@ -183,18 +192,22 @@ def test_admin_autostart_uses_elevated_flow_and_refreshes():
     assert "_refresh_elev_state" in src
     assert "_refresh_admin_autostart_state" in src
     assert "invalidate_task_cache" in src, "父进程缓存必须作废(在子进程里改的)"
-    assert "autostart.disable()" in src, "开管理员自启时要关掉普通自启(避免登录抢互斥量)"
+    # 拆开后开关管理员权限不再手动关普通自启: 自启状态由 elevated 的
+    # _do_install_admin/_do_uninstall_admin 保持
+    assert "autostart.disable()" not in src
 
 
-def test_admin_autostart_query_is_async():
+def test_admin_query_is_async():
     from com_bridge.gui import ComBridgeGui
     src = inspect.getsource(ComBridgeGui._refresh_admin_autostart_state)
     assert "Thread" in src and "_post_ui" in src
 
 
-def test_normal_autostart_refuses_when_admin_enabled():
-    """管理员自启开着时, 普通自启开关必须拒绝(而不是两个都开)。"""
+def test_autostart_switch_works_in_both_modes():
+    """管理员权限开着时, 开机自启开关不再被拒绝 —— 改任务启用/禁用。"""
     from com_bridge.gui import ComBridgeGui
     src = inspect.getsource(ComBridgeGui._on_autostart_switch)
     assert "task_exists" in src
-    assert "管理员自启" in src
+    assert "_do_set_enabled" in src
+    assert "无需再开" not in src
+    assert "request_elevated" not in src, "普通自启路径仍不得弹 UAC"
