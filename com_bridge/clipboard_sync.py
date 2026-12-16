@@ -139,22 +139,10 @@ class ClipboardSync:
                   f"{'; '.join(warnings[:3])}", flush=True)
         if not entries:
             return
-        h = hashlib.sha1()
-        for e in entries:
-            h.update(e["name"].encode("utf-8", "replace"))
-            h.update(b"\x00")
-            h.update(str(e["size"]).encode())
-            h.update(b"\x00")
-            try:                       # 大小相同但内容变过(改过文件)也要重发
-                h.update(str(int(os.path.getmtime(e["src"]))).encode())
-            except OSError:
-                pass
-        digest = h.digest()
-        if digest == self._last_files_hash:
-            self.stats["skipped_same"] = \
-                self.stats.get("skipped_same", 0) + 1
-            return
-        self._last_files_hash = digest
+        # ★ 0.5.18: 不再按内容摘要去重 —— 用户要求"每次重新复制都要重新刷新
+        #   传输清单"。上一轮拉完/清理后, 对端剪贴板里的路径已经作废; 再复制
+        #   同一个文件必须重发新清单(新 fid), 否则对端一直拿着旧清单。
+        #   (清单只有几十字节, 重发无成本)
         # ★ 0.5.16「粘贴才传」: 复制时只发**清单**(带 id), 文件内容等对端
         #   粘贴(WM_RENDERFORMAT)时凭 id 来拉 —— 见 clip_transfer.pull_files。
         fid = uuid.uuid4().hex[:12]

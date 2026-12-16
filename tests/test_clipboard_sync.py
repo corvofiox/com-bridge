@@ -183,7 +183,12 @@ def test_files_take_priority_over_text(monkeypatch, tmp_path):
     assert doc["files"][0]["name"] == "a.txt"
 
 
-def test_files_dedup_uses_mtime(monkeypatch, tmp_path):
+def test_files_recopied_resends_manifest(monkeypatch, tmp_path):
+    """0.5.18: 每次重新复制都重发新清单(新 fid) —— 即使还是同一个文件。
+
+    旧行为按 名称+大小+mtime 摘要去重 → 上一轮拉完/清理后再复制同一文件
+    不会发清单, 对端剪贴板里的旧路径已作废 → 粘贴失败。
+    """
     from com_bridge import clipboard as cbmod
     f = tmp_path / "a.txt"
     f.write_bytes(b"hello")
@@ -199,11 +204,12 @@ def test_files_dedup_uses_mtime(monkeypatch, tmp_path):
     monkeypatch.setattr(cbmod, "sample_files", lambda: [str(f)])
     s._poll_once()
     s._poll_once()
-    assert len(s._files) == 1, "同名同大小同 mtime 的文件不重复传"
-    st = f.stat()
-    os.utime(f, (st.st_atime, st.st_mtime + 10))
-    s._poll_once()
-    assert len(s._files) == 2, "内容变了(mtime 变)必须重传"
+    assert len(s._files) == 2, "重新复制必须重新发清单"
+    fids = []
+    for blob, _entries in s._files:
+        doc = cbmod.unpack_file_manifest(cbmod.unmarshall(blob)[cbmod.FMT_FILES])
+        fids.append(doc.get("id"))
+    assert fids[0] and fids[1] and fids[0] != fids[1], "每次复制都是新清单 id"
 
 
 def test_oversized_payload_skipped(monkeypatch):

@@ -450,6 +450,11 @@ class TransferWindow:
         self._name: tk.Label | None = None
         self._bar: ttk.Progressbar | None = None
         self._pct: tk.Label | None = None
+        self.dismissed_ts = 0.0     # 用户点了 ✕ 的那次结果(不再重复弹出)
+
+    def _on_close(self, _ev=None) -> None:
+        self.dismissed_ts = time.time()
+        self.hide()
 
     def _create(self) -> tk.Toplevel:
         w = tk.Toplevel(self.master)
@@ -479,6 +484,11 @@ class TransferWindow:
                              foreground=T.TEXT, font=T.FONT_UI_SMALL,
                              anchor="e", width=16)
         self._pct.pack(side="right", padx=(T.sp(8), 0))
+        # 0.5.18: 完成后右上角出现一个隐藏按钮(用户要求)
+        self._close_btn = tk.Label(box, text="✕", background=T.BG,
+                                   foreground=T.TEXT_FAINT,
+                                   font=T.FONT_UI_SMALL, cursor="hand2")
+        self._close_btn.bind("<Button-1>", self._on_close)
         w.geometry(f"{T.sp(380)}x{T.sp(112)}")
         self.win = w
         return w
@@ -494,18 +504,14 @@ class TransferWindow:
 
     @staticmethod
     def _place(w: tk.Toplevel) -> None:
-        """放到鼠标旁边(夹在屏幕内) —— "跟随鼠标所在机出现"。"""
+        """屏幕中央(0.5.18 用户要求: 不要出现在鼠标旁边, 要出现在屏幕中央)。"""
         try:
-            import ctypes
-            from ctypes import wintypes
-            pt = wintypes.POINT()
-            if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
-                w.update_idletasks()
-                ww, wh = w.winfo_width(), w.winfo_height()
-                sw, sh = w.winfo_screenwidth(), w.winfo_screenheight()
-                x = min(max(0, pt.x + 20), max(0, sw - ww))
-                y = min(max(0, pt.y + 20), max(0, sh - wh))
-                w.geometry(f"+{x}+{y}")
+            w.update_idletasks()
+            ww, wh = w.winfo_width(), w.winfo_height()
+            sw, sh = w.winfo_screenwidth(), w.winfo_screenheight()
+            x = max(0, (sw - ww) // 2)
+            y = max(0, (sh - wh) // 2)
+            w.geometry(f"+{x}+{y}")
         except Exception:  # noqa: BLE001
             pass
 
@@ -538,6 +544,15 @@ class TransferWindow:
         else:
             speed = float(info.get("speed") or 0.0)
             self._pct.configure(text=f"{frac * 100:.0f}% · {speed:.1f} MB/s")
+        # 0.5.18: 完成后右上角给一个隐藏按钮(传输中不显示)
+        try:
+            if state in ("done", "error"):
+                self._close_btn.place(relx=1.0, x=-T.sp(6), y=T.sp(4),
+                                      anchor="ne")
+            else:
+                self._close_btn.place_forget()
+        except tk.TclError:
+            pass
         try:
             shown = (self.win is not None and bool(self.win.winfo_exists())
                      and bool(self.win.winfo_ismapped()))

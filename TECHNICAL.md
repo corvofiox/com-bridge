@@ -364,6 +364,13 @@ python -m com_bridge.loopback_test --seconds 12 --tone-hz 440
       `gui._poll` 每 0.5s 驱动。
     * 回归锁: `tests/test_clip_lazy.py::test_prepare_never_blocks` 等。
 
+62. **0.5.18: 浮窗打磨 + 重新复制必刷清单(2026-12-17 用户要求)**。
+    * 浮窗: 屏幕中央(不跟鼠标); 完成后右上角 ✕ 隐藏按钮(点了 `dismissed_ts` 记下,
+      同结果不再弹); 完成 1.0s 自动消失(原 2.5s), 失败 5.0s。
+    * 去掉 `ClipboardSync._send_files` 的文件摘要去重(名称+大小+mtime): 上一轮拉完/
+      清理后对端剪贴板路径已作废, 重新复制同一文件必须发新清单(新 fid)。
+      回归锁: `tests/test_clipboard_sync.py::test_files_recopied_resends_manifest`。
+
 
 ### 开机自启(静默, 不需要管理员)
 
