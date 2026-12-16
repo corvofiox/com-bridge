@@ -530,15 +530,33 @@ def _prog_end(ok: bool, err: str = "", token: int | None = None) -> None:
         _PROGRESS["ts"] = time.time()
 
 
+def _wait_pull(batch_dir: str, timeout: float = 3600.0) -> bool:
+    """等后台拉取结束(fetched)。True=数据已就绪可交 HDROP。"""
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout:
+        with _PENDING_LOCK:
+            st = _PENDING.get(batch_dir)
+            if st is None:
+                return False
+            if st.get("fetched"):
+                return True
+            if not st.get("pulling"):
+                return False
+        time.sleep(0.05)
+    return False
+
+
 def _on_files_prepare(paths: list) -> bool:
-    """WM_RENDERFORMAT 之前调 —— **绝不阻塞**(0.5.17)。
+    """WM_RENDERFORMAT 之前调: 非粘贴(右键菜单读)绝不阻塞; 真粘贴则等拉完再交数据。
 
     0.5.16 在这里同步拉文件: 只要有人读剪贴板(资源管理器右键菜单就会读),
     Explorer 的 UI 线程被 GetClipboardData 卡住十几秒 → 整个桌面"锁死"。
-    现在:
+    现在(0.5.22):
       * 文件已就绪(fetched) → 返回 True(立刻交 HDROP);
-      * 还没拉 → 起后台线程去拉(进度浮窗显示), 本次返回 False → 拿到 NULL,
-        不卡桌面; 拉完后再粘贴/再右键 → fetched → 立刻成功。
+      * 还没拉 + 不是粘贴(右键菜单读) → 起后台线程去拉, 本次返回 False → 拿到
+        NULL, 不卡桌面(0.5.17 的修复保留);
+      * 还没拉 + 是真粘贴(Ctrl+V / 右键后点粘贴) → 等后台拉完(进度浮窗显示)
+        再返回 True 直接交 HDROP —— 一次粘贴就出文件(之前要按两次)。
     """
     paste = _is_paste_gesture()
     if paste:
@@ -547,6 +565,9 @@ def _on_files_prepare(paths: list) -> bool:
         if not st.get("lazy") or st.get("fetched"):
             continue
         _start_pull_async(batch_dir)
+        if paste:
+            if _wait_pull(batch_dir):
+                return True
         return False
     return True
 

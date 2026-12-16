@@ -74,13 +74,9 @@ def test_paste_pulls_files_from_sender(tmp_path, monkeypatch):
         assert ok, msg
         paths = cb.unpack_paths(got[-1][cb.FMT_FILES])
         assert not os.path.exists(paths[0])
-        # ★ 0.5.17: prepare 不再同步阻塞 —— 第一次返回 False(起后台线程去拉),
-        #   拉完后再调才返回 True(此时才把 HDROP 交给 Explorer)。
-        assert ct._on_files_prepare(paths) is False
-        for _ in range(300):
-            if ct._on_files_prepare(paths) is True:
-                break
-            time.sleep(0.02)
+        # ★ 0.5.22: 真粘贴时 prepare 等后台拉完再返回 True —— 一次粘贴就出文件
+        #   (0.5.17 的"非粘贴不阻塞"见 test_prepare_never_blocks)。
+        monkeypatch.setattr(ct, "_is_paste_gesture", lambda: True)
         assert ct._on_files_prepare(paths) is True
         assert os.path.exists(paths[0])
         assert open(paths[0], "rb").read() == b"A" * 4096
@@ -92,8 +88,9 @@ def test_paste_pulls_files_from_sender(tmp_path, monkeypatch):
 
 
 def test_prepare_never_blocks(tmp_path, monkeypatch):
-    """0.5.17 回归: prepare 必须立刻返回(否则 Explorer 的 UI 线程被卡 →
-    整个桌面锁死, 用户实测)。"""
+    """0.5.17 回归: 右键菜单读(非粘贴)时 prepare 必须立刻返回(否则桌面锁死,
+    用户实测)。0.5.22 起真粘贴才等拉取(见 test_paste_waits_and_returns_true)。"""
+    monkeypatch.setattr(ct, "_is_paste_gesture", lambda: False)
     b = tmp_path / "batch3"
     paths = [str(b / "x.bin")]
     ct.register_lazy_batch(str(b), paths, "f", "127.0.0.1",

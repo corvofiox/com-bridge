@@ -392,6 +392,14 @@ python -m com_bridge.loopback_test --seconds 12 --tone-hz 440
       进度加 `token`, 旧拉取的 update/end 被丢弃。
     * 回归锁: `tests/test_clip_lazy.py::test_new_manifest_cancels_and_cleans_previous_pull`。
 
+65. **0.5.22: 真粘贴时等拉完再交数据(2026-12-17 用户实测反馈)**。
+    * 用户: 粘贴后进度窗出现、传完, 但文件不出现, 要再粘贴一次才出来。
+    * 原因: 0.5.17 起 prepare 一律不阻塞 → 真粘贴也返回 False → 本次粘贴作废。
+    * 修: `_on_files_prepare` 判为真粘贴时 `_wait_pull(batch)` 等 fetched → 返回 True
+      → 立刻交 HDROP(一次粘贴即可); 非粘贴(右键菜单读)仍不阻塞走后台。
+      (ClipRenderWnd 在独立线程 ClipRenderWnd 跑消息循环, 阻塞不影响 Tk 浮窗刷新)
+    * 回归锁: `test_paste_waits_and_returns_true`、`test_prepare_never_blocks`。
+
 
 ### 开机自启(静默, 不需要管理员)
 

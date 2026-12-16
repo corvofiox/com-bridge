@@ -524,7 +524,7 @@ class TransferWindow:
             self._title.configure(text="接收失败", foreground=T.DANGER)
             self._name.configure(text=(str(info.get("error") or ""))[:80])
         elif state == "done":
-            self._title.configure(text="接收完成 · 可以粘贴了",
+            self._title.configure(text="接收完成",
                                   foreground=T.SUCCESS)
             self._name.configure(text=str(info.get("name") or ""))
         else:
