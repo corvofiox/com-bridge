@@ -323,3 +323,56 @@ def test_render_loop_refills_when_level_drained():
     i_budget = src.index("budget = max(0, min(avail, render_target - padding))")
     i_refill = src.index("if self._refill:", i_budget)
     assert i_refill > i_budget
+
+
+# =====================================================================
+# 5. EnvelopeRateEstimator — 设备速率的分桶中位数 (0.5.2 补)
+#    真机 0.5.1 实测: 全窗 OLS 斜率会被短停顿(欠载)拉低 → D 低估 →
+#    ratio 偏高 → 消费更快 → 水位更低 → 更多停顿 (正反馈, 水位 15ms→0).
+#    设备位置只在真正播放时前进, 停顿只会让观测速率**偏低** ——
+#    用 4s 桶速率的中位数即可忽略少数停顿桶。
+# =====================================================================
+
+def test_envelope_estimator_recovers_rate_with_stalls():
+    from com_bridge.audio_sync import EnvelopeRateEstimator
+    est = EnvelopeRateEstimator(bucket_s=4.0, buckets=12)
+    true_rate = 48000.0
+    t = 0.0
+    pos = 0.0
+    while t < 120.0:
+        prev = t
+        t += 0.002
+        # 每 13 秒来 0.15 秒"停走"(欠载): 时间照走, 位置不走
+        stalled = (int(prev) % 13 == 5) and ((prev % 1.0) < 0.15)
+        if not stalled:
+            pos += true_rate * 0.002
+        est.note(t, pos)
+    s = est.slope()
+    assert s is not None
+    assert abs(s - true_rate) / true_rate < 1e-4, (
+        f"分桶中位数应忽略停顿, 实得 {s:.1f}")
+
+
+def test_envelope_estimator_none_until_enough_buckets():
+    from com_bridge.audio_sync import EnvelopeRateEstimator
+    est = EnvelopeRateEstimator(bucket_s=4.0, buckets=12, min_buckets=3)
+    for i in range(1, 500):        # 0.002s 步进 → 只攒到 <1s, 不够 3 桶
+        est.note(i * 0.002, i * 0.002 * 48000.0)
+    assert est.slope() is None
+
+
+def test_envelope_estimator_resets_on_huge_gap():
+    from com_bridge.audio_sync import EnvelopeRateEstimator
+    est = EnvelopeRateEstimator(bucket_s=4.0, buckets=12)
+    for i in range(1, 100000):      # 200s @2ms
+        est.note(i * 0.002, i * 0.002 * 48000.0)
+    s1 = est.slope()
+    assert s1 is not None and abs(s1 - 48000.0) < 1.0
+    est.reset()
+    assert est.slope() is None and est.points == 0
+
+
+def test_render_loop_device_rate_uses_envelope_estimator():
+    src = inspect.getsource(Server._render_loop)
+    assert "EnvelopeRateEstimator" in src, "设备速率必须用分桶中位数(抗停顿)"
+    assert "bucket_s" in src

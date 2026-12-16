@@ -178,3 +178,88 @@ def _median(xs: list[float]) -> float:
     if n % 2:
         return ys[n // 2]
     return 0.5 * (ys[n // 2 - 1] + ys[n // 2])
+
+
+class EnvelopeRateEstimator:
+    """设备速率估计: 分桶速率的**中位数** — 对"位置停走"鲁棒。
+
+    设备播放位置只在我们真正供数时前进。欠载、未起播、空档都会让位置
+    "停走", 而且这种停顿只会把观测速率拉**低**。用全窗最小二乘斜率时,
+    一个 50ms 的停顿就能把 45s 窗的速率拉低 ~0.1% —— 真机 0.5.1 踩到的
+    正反馈: 水位偏低 → 偶发欠载 → 位置停顿 → D 低估 → ratio 偏高 →
+    消费更快 → 水位更低 → 塌到 0。
+
+    这里把 (t, 累计计数) 按 ~bucket_s 分桶, 每桶一个瞬时速率 Δcount/Δt,
+    保留最近若干桶, 取**中位数** —— 停顿只污染少数桶, 中位数仍是干净速率。
+    """
+
+    def __init__(self, bucket_s: float = 4.0, buckets: int = 12,
+                 min_buckets: int = 3, reset_gap_s: float = 0.5):
+        self.bucket_s = float(bucket_s)
+        self.buckets = int(buckets)
+        self.min_buckets = int(min_buckets)
+        self.reset_gap_s = float(reset_gap_s)
+        self._lock = threading.Lock()
+        self._rates: list[float] = []
+        self._b_t: float | None = None
+        self._b_c: float = 0.0
+        self._last_note_t: float | None = None
+        self._cache: float | None = None
+        self._dirty = True
+
+    def reset(self) -> None:
+        with self._lock:
+            self._rates.clear()
+            self._b_t = None
+            self._b_c = 0.0
+            self._last_note_t = None
+            self._cache = None
+            self._dirty = True
+
+    def note(self, t: float, count: float) -> None:
+        with self._lock:
+            if self._last_note_t is not None:
+                if t < self._last_note_t - 1.0:
+                    # 时间轴大幅倒退: 样本作废
+                    self._rates.clear()
+                    self._b_t = None
+                    self._dirty = True
+                elif t - self._last_note_t > self.reset_gap_s:
+                    # 大断档: 跨断档的桶不可比 → 重开桶(旧桶仍是有效历史)
+                    self._b_t = None
+                    self._dirty = True
+            if self._last_note_t is None or t > self._last_note_t:
+                self._last_note_t = t
+            if self._b_t is None:
+                self._b_t = t
+                self._b_c = count
+                return
+            dt = t - self._b_t
+            if dt >= self.bucket_s:
+                if dt > 0.0:
+                    self._rates.append((count - self._b_c) / dt)
+                    if len(self._rates) > self.buckets:
+                        del self._rates[:len(self._rates) - self.buckets]
+                self._b_t = t
+                self._b_c = count
+                self._dirty = True
+
+    @property
+    def points(self) -> int:
+        return len(self._rates)
+
+    def slope(self) -> float | None:
+        with self._lock:
+            if not self._dirty and self._cache is not None:
+                return self._cache
+            rs = self._rates
+            if len(rs) < self.min_buckets:
+                self._cache = None
+                self._dirty = False
+                return None
+            s = sorted(rs)
+            n = len(s)
+            med = s[n // 2] if n % 2 else 0.5 * (s[n // 2 - 1] + s[n // 2])
+            self._cache = med
+            self._dirty = False
+            return med

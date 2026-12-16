@@ -1014,8 +1014,8 @@ class Server:
         #   ② 水位: 带内不动; 超过 1.5×目标才做一次"线性交叉淡化滑窗"
         #      丢弃(≤8ms, 6ms 淡入淡出, 没有采样台阶);
         #   ③ 欠载时沿用原来的 fade/静音逻辑。
-        from .audio_sync import ClockRateEstimator
-        self._render_rate = ClockRateEstimator(window_s=45.0, min_span_s=8.0)
+        from .audio_sync import ClockRateEstimator, EnvelopeRateEstimator
+        self._render_rate = EnvelopeRateEstimator(bucket_s=4.0, buckets=12)
         self._written_total = 0
         ratio = 1.0
         ratio_target = 1.0
@@ -1052,15 +1052,21 @@ class Server:
                         self._refill = False
                         print(f"[server] 水位已攒回({level_ms:.0f}ms) -> 恢复消费",
                               flush=True)
-                elif (primed and peer_buf is not None
-                        and level_ms < self.jitter_ms * 0.3):
-                    if self._low_since is None:
-                        self._low_since = now_s
-                    elif now_s - self._low_since >= 0.3:
-                        self._refill = True
+                elif primed and peer_buf is not None:
+                    # 滞回判据: <0.35×目标 记"低"; 只有回升到 >0.6×目标 才
+                    # 清零计时 —— 水位在阈值附近抖动(实测 8~16ms 抖动跨过
+                    # 18ms)时不能反复清零, 否则永远不触发
+                    if level_ms < self.jitter_ms * 0.35:
+                        if self._low_since is None:
+                            self._low_since = now_s
+                        elif now_s - self._low_since >= 0.35:
+                            self._refill = True
+                            self._low_since = None
+                            print(f"[server] 水位见底({level_ms:.0f}ms 持续 "
+                                  f"0.35s) -> 暂停消费, 攒回抖动缓冲",
+                                  flush=True)
+                    elif level_ms > self.jitter_ms * 0.6:
                         self._low_since = None
-                        print(f"[server] 水位见底({level_ms:.0f}ms 持续 0.3s) -> "
-                              f"暂停消费, 攒回抖动缓冲", flush=True)
                 else:
                     self._low_since = None
                 if not primed:
@@ -1136,9 +1142,9 @@ class Server:
                                   f"空转={getattr(self, '_render_empty_loops', 0)}",
                                   flush=True)
                 # ── 速率匹配 + 水位管理 (v0.5 重做) ───────────────────
-                # ① 速率: 两路长窗(45s)最小二乘斜率估计, 慢速逼近
-                #      ratio = 到达帧率(接收端时钟) / 设备实际消费帧率。
-                #    抖动/突发/窗口边界噪声都被回归平均掉 → 长期只有 ppm 级漂移。
+                # ① 速率: 到达帧率 = 45s 长窗最小二乘斜率(ClockRateEstimator);
+                #    设备帧率 = IAudioClock 位置 4s 桶速率的中位数(p50,
+                #    EnvelopeRateEstimator, 抗欠载停顿); ratio = 到达/设备, 慢速逼近。
                 # ② 水位: 只在 > 1.5×目标 时做一次交叉淡化滑窗丢弃(带内不动)。
                 #    ratio 不再参与水位控制 —— 旧控制器每轮都在动它才会满量程摆。
                 # ★ 设备真实消费速率: IAudioClock.GetPosition (pos, qpc)

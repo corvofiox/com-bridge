@@ -241,6 +241,9 @@ python -m com_bridge.loopback_test --seconds 12 --tone-hz 440
     * 回归锁: `tests/test_audio_sync_v2.py`(估算器: 抖动下精度/断档清窗/轻微乱序/异常延迟/零跨度; crossfade_drop: 32/16bit 连续性、跨 chunk、数据不足拒绝; 源码守卫: 旧控制器常量/RATIO_* 必须消失、ratio 限幅 ±0.5%、note_packet 接长窗估计器、agent 静音走 QPC 节奏), `tests/test_audio_watermark.py` 与 `tests/test_four_bugfixes_2026_10_19.py` 对应断言随设计改写。全量 962 passed / 1 skipped + 1 环境性托盘失败(SSH 非交互)。
     * ★ 0.5.0 首次真机部署暴露的两处(0.5.1 当日修): ① agent 重启(失联 2s)后水位被耗尽到 0, 之后**永久卡在 0**(速率已匹配 → 消费==到达, 没有任何机制能把水位加回来): 欠载 200/s 涨、见底 +1~7/5s、渲染缓冲 20-46ms 抖动。修法 = "攒回"模式: `primed` 且水位持续 0.3s < 0.3×jitter_ms → `_refill=True` 强制 budget=0(暂停消费, 走 empty 分支补静音维持设备), 队列以 1000ms/s 涨回目标(60ms)即恢复; ② "设备消费速率"原用 `written_total − padding` 代理 —— 真机能跑对(稳态 padding 恒定 → consumed=d 真实消费率, 实测收敛到 1.0032=A/D), 但依赖 padding 稳定且暂停/欠载时会失真; 改用 WASAPI **IAudioClock**(实测共享模式渲染流 `GetService` 可取: GetFrequency=384000=8×48000, GetPosition→(pos,qpc) 同源), frames=pos×rate/freq, t=qpc/1e7s; 位置 0.25s 不走(=设备未在播放)就清窗 —— 否则静止段斜率≈0 把 ratio 拉跑。本机实测设备时钟比名义慢 0.31%(=旧日志里必须靠积分吸收的 0.2~0.5%)。
     * 回归锁(0.5.1 追加): `tests/test_audio_sync_v2.py` 第 4 节 — IAudioClock 接口/GetPosition 探针、`_render_loop` 必须用 device_position + `_devpos_last_pos` 停滞清窗、`_refill/_low_since` 攒回模式。
+    * ★★ 0.5.1 真机又暴露两点(0.5.2 修): ① **设备速率用全窗 OLS 斜率会被短停顿拉低**(设备位置只在真正播放时前进; 欠载/起初未供数时"停走" → 观测速率偏低): 实测窗口里一个 ~0.3s 的停走 → D 估 47940(−0.12%) → ratio 偏高 → 消费更快 → 水位更低 → 更多欠载 → 正反馈, 水位从 190→0 塌下去(日志 ratio 1.0001→1.0025→1.0013、欠载 58→1141、见底 9). 修 = `EnvelopeRateEstimator`: 4s 分桶 Δcount/Δt, 取近 12 桶(48s)的**中位数** —— 停顿只污染少数桶; 另实测(`probe_audioclock2.py`) IAudioClock 本身很准(15s OLS: 47999.88 fps vs 实写 48000.23, 误差 0.0007%)。
+    * ★★ 0.5.1 攒回触发也太脆: 水位在阈值(18ms)附近抖动(8~16ms 跨阈值)→ `_low_since` 被反复清零 → 永远不触发(日志有首轮触发, 之后水位再次跌到 0 却不触发). 修 = 滞回: 低于 0.35×目标 开始计时, **只有回升超过 0.6×目标才清零**; 累计 0.35s 触发。
+    * 回归锁(0.5.2 追加): `tests/test_audio_sync_v2.py` 第 5 节 — EnvelopeRateEstimator(带停顿时恢复真实速率/桶不足返回 None/大断档)、`_render_loop` 用 EnvelopeRateEstimator。
 
 
 ### 开机自启(静默, 不需要管理员)
