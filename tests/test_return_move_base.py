@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import time
+from collections import defaultdict
 from types import SimpleNamespace
 
 import pytest
@@ -29,7 +30,7 @@ VD = SimpleNamespace(left=0, top=0, right=1920, bottom=1080)
 def _make_server():
     s = Server.__new__(Server)
     s._edge = None
-    s.stats = {}
+    s.stats = defaultdict(int)
     s.side = "right"
     s._ret_place = None
     s._ret_place_ts = 0.0
