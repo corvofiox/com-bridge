@@ -2232,11 +2232,11 @@ class Server:
                 #   比例沿跨越边的切向, 与去程 _send_place_event 对称。
                 f = ev.a / 65535.0
                 px, py = fraction_to_pixel(f, self.side)
-                inj.move_absolute(px, py)
+                n = inj.move_absolute(px, py)
                 self._ret_place = (px, py)
                 self._ret_place_ts = time.monotonic()
                 print(f"[server] 回程定位 -> ({px},{py}) "
-                      f"[边={self.side}, f={f:.3f}]", flush=True)
+                      f"[边={self.side}, f={f:.3f}] n={n}", flush=True)
                 self._spawn_return_verify(px, py)
             elif ev.type == EV_MOUSE_MOVE_REL:
                 self._apply_return_move(ev.a, ev.b)
@@ -2264,14 +2264,18 @@ class Server:
         def _run():
             t0 = time.perf_counter()
             samples = []
+            times = []
             for at in (0.003, 0.010, 0.030, 0.100, 0.300):
                 while time.perf_counter() - t0 < at:
                     time.sleep(0.0005)
+                times.append(round((time.perf_counter() - t0) * 1000.0, 1))
                 samples.append(get_cursor_pos())
+            h = getattr(self._hider, "hidden", None)
             bad = abs(samples[0][0] - ex) > 40 or abs(samples[0][1] - ey) > 40
             print(f"[server] 回程落点核对 期望=({ex},{ey}) "
                   f"+3={samples[0]} +10={samples[1]} +30={samples[2]} "
                   f"+100={samples[3]} +300={samples[4]} "
+                  f"t={times} hider_shown={h} "
                   f"{'!! 偏差' if bad else 'OK'}", flush=True)
         threading.Thread(target=_run, daemon=True,
                          name="ReturnVerify").start()
@@ -2295,11 +2299,11 @@ class Server:
             v = virtual_desktop()
             nx = max(v.left, min(v.right - 1, base[0] + int(dx)))
             ny = max(v.top, min(v.bottom - 1, base[1] + int(dy)))
-            InputInjector.move_absolute(nx, ny)
+            n2 = InputInjector.move_absolute(nx, ny)
             self._ret_place = (nx, ny)
             self._ret_place_ts = now
             print(f"[server] 回程位移 dx={dx} dy={dy} "
-                  f"基准定位 -> ({nx},{ny})", flush=True)
+                  f"基准定位 -> ({nx},{ny}) n={n2}", flush=True)
         else:
             self._ret_place = None
             InputInjector.move_relative(dx, dy)

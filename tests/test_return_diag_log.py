@@ -26,6 +26,12 @@ def test_server_logs_post_return_move():
     assert "dx={dx} dy={dy}" in src
 
 
+def test_server_logs_move_absolute_return_value():
+    src = inspect.getsource(server_mod.Server._on_return_event)
+    assert "n={n}" in src
+    assert "n={n2}" in inspect.getsource(server_mod.Server._apply_return_move)
+
+
 def test_server_logs_cursor_before_return_place():
     src = inspect.getsource(server_mod.Server._on_return_event)
     assert "回程前光标=" in src
@@ -36,4 +42,4 @@ def test_server_spawns_return_verify_after_placement():
     src = inspect.getsource(server_mod.Server._on_return_event)
     assert "_spawn_return_verify(px, py)" in src
     v = inspect.getsource(server_mod.Server._spawn_return_verify)
-    assert "+3=" in v and "+300=" in v
+    assert "+3=" in v and "+300=" in v and "hider_shown=" in v
