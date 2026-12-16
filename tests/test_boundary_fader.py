@@ -80,6 +80,33 @@ def test_no_alteration_when_continuously_loud():
     assert diff < 1e-6, f"持续有声时数据被改动 diff={diff}"
 
 
+def test_quiet_music_is_not_mistaken_for_silence():
+    """低电平音乐块(rms 5.7e-4 < 旧阈值 1e-3)不得被判为静音 → 不得淡入淡出。
+
+    回归(0.5.13): 旧 silent_rms=1e-3 是**绝对**阈值、按块判定。用户低音量
+    播放(readme 实测 gain 0.07)时 39% 的块 rms 在 1e-3 以下, 10s 内状态
+    翻转 591 次 → 每块边界都做 5ms 淡入/淡出 → 常驻"沙沙"。
+    """
+    f = BoundaryFader(CH, 8, 32, fade_ms=5.0, rate=SR)
+    n = 480
+    blocks = []
+    src_parts = []
+    for i in range(8):
+        amp = 8e-4 if i % 2 == 0 else 5e-3    # 交错: 一半块低于旧阈值
+        t = np.arange(i * n, (i + 1) * n) / SR
+        w = (np.sin(2 * np.pi * TONE_HZ * t) * amp).astype(np.float32)
+        blocks.append(np.stack([w, w], axis=1).astype("<f4").tobytes())
+        src_parts.append(w)
+    x = _feed(f, blocks)
+    src = np.concatenate(src_parts).astype(np.float64)
+    assert f.fades_in == 0 and f.fades_out == 0, \
+        f"低电平音乐被当成静音: fades_in={f.fades_in} fades_out={f.fades_out}"
+    m = min(len(x), len(src))
+    assert m > 8 * n - f.fade_frames - 10, f"产出过短: {m}"
+    diff = float(np.abs(x[:m] - src[:m]).max())
+    assert diff < 1e-6, f"低电平音乐被改动了 diff={diff}"
+
+
 def test_audio_is_not_lost():
     """只改样本值, 不得丢帧(允许 FADE 帧尾窗)。"""
     _tone.n = 0

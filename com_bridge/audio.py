@@ -254,12 +254,20 @@ class BoundaryFader:
 
     def __init__(self, channels: int, block_align: int, bits: int,
                  fade_ms: float = 5.0, rate: int = 48000,
-                 silent_rms: float = 1e-3):
+                 silent_rms: float = 1e-6):
         self.channels = channels
         self.block_align = block_align
         self.bits = bits
         self.rate = rate
         self.fade_frames = max(8, int(rate * fade_ms / 1000.0))
+        # ★★★ 2026-12-17 修复: 静音阈值从 1e-3 降到 1e-6(0.5.13)。
+        #   旧值 1e-3 是**绝对**阈值, 而且是按"每块"判定的: 音量一低
+        #   (用户 PotPlayer 实测到达主机只有 0.07 倍 → 音乐块 rms 常在
+        #   3e-4~1e-3 之间), 大量正常音乐块被误判为"静音" → 每块边界都做
+        #   5ms 淡入/淡出 → 10 秒内状态翻转 591 次(2.5ms 块, 39% 块被判静音)
+        #   → 用户听到的"沙沙"常驻杂音。
+        #   真正的静音只有两种: agent 的静音补包 / server 的静音填充 ——
+        #   都是**全零**字节, rms=0; 所以阈值放到 1e-6 就够(音乐再轻也远高于它)
         self.silent_rms = silent_rms
         self._hold = b""              # 尚未发出的尾部(原始字节)
         self._was_silent = True       # 上一块是否为静音
