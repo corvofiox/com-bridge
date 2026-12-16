@@ -402,7 +402,9 @@ def lookup_outgoing(fid: str):
 # 用一个 20ms 轮询 GetAsyncKeyState(VK_RBUTTON) 的小线程记右键时刻
 # (server 有低级钩子但 agent 没有, 这里统一用轮询, 两边都能用)。
 
-_RCLICK_WINDOW_S = 0.8      # 右键后这么久内的剪贴板读取 = 菜单读, 不算粘贴
+_RCLICK_WINDOW_S = 0.4      # 右键后这么久内的剪贴板读取 = 菜单读, 不算粘贴
+#                            (菜单读紧跟在右键按下之后 ~几十ms; 窗口别开太大,
+#                             否则右键后很快点"粘贴"会被误判成菜单读 → 不显示浮窗)
 _RCLICK_POLL_S = 0.02
 _last_rclick = 0.0
 _rclick_started = False
