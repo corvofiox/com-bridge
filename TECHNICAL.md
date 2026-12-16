@@ -333,6 +333,22 @@ python -m com_bridge.loopback_test --seconds 12 --tone-hz 440
       启动 `_prune_batches(keep=30)` 仍兜底。窗口失败 → 退回立即写入(旧行为)。
     * 回归锁: `tests/test_clip_cleanup.py`(4 项)。
 
+60. **0.5.16: 「粘贴才传」— 复制只发清单, 对端粘贴时才拉文件(2026-12-17, 用户选定)**。
+    * 用户问 "现在是复制一个文件的同时就开始直接传输么?" → 是(旧行为: Ctrl+C 立刻整份推,
+      实测 366.7MB/7s) → 用户选「改成粘贴才传」。
+    * 复制端: `ClipboardSync._send_files` 生成 fid → `register_outgoing(fid, entries)`
+      (`_OUTGOING` 有界, 最近 8 份) → `pack_file_manifest(entries, fid=fid)` → 只发清单
+      (server/agent `_on_local_files` 改 `tx.put(blob)` 不再带 entries)。
+    * 接收端: ClipInbox 收到清单(saved 空) → `register_lazy_batch(...)` → emit
+      `pack_paths(未来路径)` → clipboard.apply(延迟渲染, 文件尚不存在)。
+    * 粘贴时: WM_RENDERFORMAT → **prepare hook** → `_on_files_prepare` → `pull_files`
+      (连对端 CLIPBOARD_PORT, 发 `K_PULL + fid`) → 发送端 `ClipInbox._serve_pull`
+      按帧回文件 → 落盘 → 才 `_set_hdrop_locked` 给 HDROP(大文件 Explorer 会等)。
+      拉取失败 → prepare 返回 False → 不给 HDROP(粘贴失败, 再 Ctrl+V 重试)。
+    * `server/agent._ensure_clipboard` 调 `set_peer_host(peer_host/host)`。
+    * 兼容: 旧 eager 路径(saved 非空)保留; 顺手修 `_handle` ACK 竞态(ACK 改到落盘/emit 之后)。
+    * 回归锁: `tests/test_clip_lazy.py`(5 项)。
+
 
 ### 开机自启(静默, 不需要管理员)
 

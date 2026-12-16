@@ -51,4 +51,6 @@
 #         (打包 exe 才生效; 不可写回退 LOCALAPPDATA; 旧 config 自动迁移)
 # 0.5.15: 互传文件落位(粘贴)后自动清理 received 暂存 — CF_HDROP 延迟渲染感知粘贴,
 #         等 Explorer 拷完再删; 剪贴板被换掉立刻删
-__version__ = "0.5.15"
+# 0.5.16: 「粘贴才传」— 复制只发文件清单(带 id), 对端粘贴(WM_RENDERFORMAT)时才
+#         连回发送端拉文件(K_PULL), 拉完才把 HDROP 交给 Explorer
+__version__ = "0.5.16"

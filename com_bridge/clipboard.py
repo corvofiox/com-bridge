@@ -414,12 +414,17 @@ def sample_files() -> list[str]:
 #
 #   {"files": [{"name": "照片/a.jpg", "size": 123}, ...], "total": 123}
 
-def pack_file_manifest(entries: list[dict]) -> bytes:
-    """entries: [{"name": 相对路径, "size": 字节}] -> JSON bytes。"""
+def pack_file_manifest(entries: list[dict], fid: str = "") -> bytes:
+    """entries: [{"name": 相对路径, "size": 字节}] -> JSON bytes。
+
+    fid: 清单 id(0.5.16「粘贴才传」用 —— 对端粘贴时拿它来按需拉文件)。
+    """
     items = [{"name": str(e.get("name", "")),
               "size": int(e.get("size", 0))} for e in entries
              if e.get("name")]
     doc = {"files": items, "total": sum(i["size"] for i in items)}
+    if fid:
+        doc["id"] = str(fid)
     return json.dumps(doc, ensure_ascii=False).encode("utf-8")
 
 
@@ -429,7 +434,7 @@ def unpack_file_manifest(raw: bytes) -> dict:
         doc = json.loads(raw.decode("utf-8"))
         files = doc.get("files")
         if not isinstance(files, list):
-            return {"files": [], "total": 0}
+            return {"files": [], "total": 0, "id": ""}
         out = []
         for f in files:
             if not isinstance(f, dict):
@@ -438,9 +443,10 @@ def unpack_file_manifest(raw: bytes) -> dict:
             if not name:
                 continue
             out.append({"name": name, "size": int(f.get("size", 0) or 0)})
-        return {"files": out, "total": sum(f["size"] for f in out)}
+        return {"files": out, "total": sum(f["size"] for f in out),
+                "id": str(doc.get("id") or "")}
     except Exception:  # noqa: BLE001
-        return {"files": [], "total": 0}
+        return {"files": [], "total": 0, "id": ""}
 
 
 # --- 写入 -------------------------------------------------------------
@@ -647,17 +653,20 @@ _render_lock = threading.Lock()
 _render_hwnd = None
 _render_ready = threading.Event()
 _render_pending = None           # list[str] | None: 延迟渲染待交的路径
-_render_hooks = {"rendered": None, "cleared": None}
+_render_hooks = {"rendered": None, "cleared": None, "prepare": None}
 
 
-def set_files_hooks(rendered=None, cleared=None) -> None:
+def set_files_hooks(rendered=None, cleared=None, prepare=None) -> None:
     """登记延迟渲染回调(由 clip_transfer 挂上)。
 
+    prepare(paths):  交出 HDROP 之前调 —— 懒加载批次要在这时把文件从对端拉过来
+                     (可以阻塞; 返回 False = 没准备好, 本次粘贴失败)
     rendered(paths): 有人来取文件列表了(Explorer 粘贴开始)
-    cleared():       剪贴板被别的程序替换/清空(这批文件没人再粘了)
+    cleared(paths):  剪贴板被别的程序替换/清空(这批文件没人再粘了)
     """
     _render_hooks["rendered"] = rendered
     _render_hooks["cleared"] = cleared
+    _render_hooks["prepare"] = prepare
 
 
 def _fire_render_hook(name, *args) -> None:
@@ -678,6 +687,16 @@ def _render_wndproc(hwnd, msg, wparam, lparam):
     try:
         if msg == WM_RENDERFORMAT:
             if int(wparam) == CF_HDROP and _render_pending:
+                # ★ 0.5.16「粘贴才传」: 文件还没落地(只有清单)时, 这里先把内容
+                #   从对端拉过来 —— 会阻塞, Explorer 的粘贴会等到拉完。
+                prep = _render_hooks.get("prepare")
+                if prep is not None:
+                    try:
+                        ready = prep(list(_render_pending))
+                    except Exception:  # noqa: BLE001
+                        ready = False
+                    if ready is False:
+                        return 0        # 没准备好 → 不给 HDROP(粘贴失败)
                 _set_hdrop_locked(_render_pending)
                 _fire_render_hook("rendered", list(_render_pending))
             return 0

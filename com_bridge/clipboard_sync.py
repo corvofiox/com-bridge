@@ -23,6 +23,7 @@ import hashlib
 import os
 import threading
 import time
+import uuid
 
 from . import clipboard as cb
 
@@ -154,14 +155,19 @@ class ClipboardSync:
                 self.stats.get("skipped_same", 0) + 1
             return
         self._last_files_hash = digest
-        manifest = cb.pack_file_manifest(entries)
+        # ★ 0.5.16「粘贴才传」: 复制时只发**清单**(带 id), 文件内容等对端
+        #   粘贴(WM_RENDERFORMAT)时凭 id 来拉 —— 见 clip_transfer.pull_files。
+        fid = uuid.uuid4().hex[:12]
+        from .clip_transfer import register_outgoing
+        register_outgoing(fid, entries)
+        manifest = cb.pack_file_manifest(entries, fid=fid)
         blob = cb.marshall({cb.FMT_FILES: manifest})
         if not blob:
             return
         try:
             self._on_files(blob, entries)
             self.stats["files_sent"] = self.stats.get("files_sent", 0) + 1
-            print(f"[clip] 复制了 {len(entries)} 个文件({total} 字节) -> 开始同步",
-                  flush=True)
+            print(f"[clip] 复制了 {len(entries)} 个文件({total} 字节) -> 已发清单"
+                  f"(粘贴时再传)", flush=True)
         except Exception:  # noqa: BLE001
             self.stats["errors"] = self.stats.get("errors", 0) + 1

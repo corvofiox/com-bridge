@@ -65,6 +65,8 @@ K_DONE = 7
 # 接收端专用: 对端在 K_DONE 之前断开(主动中止, 非协议错误)
 ABORTED_NOTE = "对端中止传输(未完成)"
 K_ACK = 8
+# 0.5.16「粘贴才传」: 接收端粘贴时连回发送端, 用清单 id 来拉文件内容
+K_PULL = 9
 
 # 上限: 图片(裸 DIB)可以很大; 文件总量远大于剪贴板内容。两者都要有明确口径,
 # 否则对端一个畸形头就能把磁盘/内存打爆。
@@ -353,7 +355,182 @@ def _on_files_cleared(paths=None) -> None:
         _delete_batch(batch_dir)
 
 
-cb.set_files_hooks(rendered=_on_files_rendered, cleared=_on_files_cleared)
+# --- 0.5.16「粘贴才传」: 复制只发清单, 粘贴时才拉文件 --------------------
+#
+# 用户 2026-12-17: "现在是复制一个文件的同时就开始直接传输么?" → 改成:
+#   副机 Ctrl+C → 只发**清单**(几十字节, 带清单 id) → 主机把清单里的目标路径
+#   (received\<批>\<相对路径>, 文件还不存在) 挂上剪贴板(延迟渲染) →
+#   主机 Ctrl+V → WM_RENDERFORMAT → prepare hook → 连回发送端(K_PULL + id)
+#   → 发送端按帧把文件发过来 → 写完 → 才把 HDROP 交给 Explorer。
+# 大文件粘贴时 Explorer 会等(几秒~几十秒), 这是选定的代价。
+#
+# 发送端要留着清单→源文件的映射(_OUTGOING, 有界), 等对端来拉。
+
+_PEER_HOST: str | None = None      # 对端地址(由 server/agent 设置)
+_OUTGOING_LOCK = threading.Lock()
+_OUTGOING: dict = {}               # fid -> entries(带 src)
+_OUTGOING_MAX = 8                  # 只留最近 8 份清单
+
+
+def set_peer_host(host: str | None) -> None:
+    """登记对端地址(粘贴拉取时连它的 CLIPBOARD_PORT)。"""
+    global _PEER_HOST
+    _PEER_HOST = host
+
+
+def register_outgoing(fid: str, entries: list) -> None:
+    """记住这份清单的源文件, 等对端粘贴时来拉。"""
+    if not fid:
+        return
+    with _OUTGOING_LOCK:
+        _OUTGOING[fid] = list(entries)
+        while len(_OUTGOING) > _OUTGOING_MAX:
+            _OUTGOING.pop(next(iter(_OUTGOING)))
+
+
+def lookup_outgoing(fid: str):
+    with _OUTGOING_LOCK:
+        return _OUTGOING.get(fid)
+
+
+def register_lazy_batch(batch_dir: str, paths: list, fid: str,
+                        peer: str | None, manifest: list) -> None:
+    """登记一批"只有清单、文件还没到"的暂存(等粘贴时拉)。"""
+    with _PENDING_LOCK:
+        _PENDING[batch_dir] = {"paths": list(paths), "rendered": False,
+                               "lazy": True, "fid": fid, "peer": peer,
+                               "manifest": list(manifest), "fetched": False}
+
+
+def _on_files_prepare(paths: list) -> bool:
+    """WM_RENDERFORMAT 之前调: 懒加载批次先把文件从对端拉过来(阻塞)。
+
+    返回 False = 没拉到 → 这次粘贴失败(不给 HDROP)。
+    """
+    for batch_dir, st in _find_by_paths(paths):
+        if not st.get("lazy") or st.get("fetched"):
+            continue
+        ok, msg = _pull_batch(batch_dir, st)
+        if not ok:
+            try:
+                print(f"[clip] !! 粘贴时拉取失败: {msg}", flush=True)
+            except Exception:  # noqa: BLE001
+                pass
+            return False
+        with _PENDING_LOCK:
+            cur = _PENDING.get(batch_dir)
+            if cur is not None:
+                cur["fetched"] = True
+    return True
+
+
+def _pull_batch(batch_dir: str, st: dict):
+    peer = st.get("peer") or _PEER_HOST
+    fid = st.get("fid") or ""
+    manifest = st.get("manifest") or []
+    if not peer:
+        return False, "不知道对端地址"
+    return pull_files(peer, CLIPBOARD_PORT, fid, manifest, batch_dir)
+
+
+def pull_files(host: str, port: int, fid: str, manifest: list,
+               batch_dir: str) -> tuple:
+    """粘贴时向发送端拉取这批文件(发送端见 ClipInbox._serve_pull)。"""
+    try:
+        sock = socket.create_connection((host, port),
+                                        timeout=CONNECT_TIMEOUT_S)
+    except OSError as exc:
+        return False, f"连不上 {host}:{port} ({exc})"
+    total = sum(int(e.get("size", 0)) for e in manifest)
+    try:
+        print(f"[clip] 粘贴 → 向 {host} 拉取 {len(manifest)} 个文件"
+              f"({total / 1048576:.1f} MB)…", flush=True)
+    except Exception:  # noqa: BLE001
+        pass
+    t0 = time.monotonic()
+    got = 0
+    cur_fh = None
+    cur_left = 0
+    err = ""
+    ok = False
+    try:
+        sock.settimeout(IO_TIMEOUT_S)
+        send_frame(sock, K_PULL, str(fid).encode("utf-8"))
+        os.makedirs(batch_dir, exist_ok=True)
+        while True:
+            fr = read_frame(sock)
+            if fr is None:
+                err = "对端断开"
+                break
+            kind, payload = fr
+            if kind == K_FILE_START:
+                idx, size = struct.unpack("<HQ", payload[:10])
+                if idx >= len(manifest):
+                    err = "文件帧头部非法"
+                    break
+                rel = sanitize_relpath(manifest[idx].get("name", ""))
+                if not rel:
+                    err = f"非法路径 {manifest[idx].get('name')!r}"
+                    break
+                dest = os.path.join(batch_dir, *rel.split("/"))
+                os.makedirs(os.path.dirname(dest) or batch_dir,
+                            exist_ok=True)
+                cur_fh = open(dest, "wb")
+                cur_left = int(size)
+            elif kind == K_FILE_DATA:
+                if cur_fh is None:
+                    err = "文件数据先于头部"
+                    break
+                cur_fh.write(payload)
+                cur_left -= len(payload)
+                got += len(payload)
+            elif kind == K_FILE_END:
+                if cur_fh is not None:
+                    cur_fh.close()
+                    cur_fh = None
+                if cur_left > 0:
+                    err = f"文件长度不足(差 {cur_left} 字节)"
+                    break
+            elif kind == K_DONE:
+                ok = True
+                break
+            elif kind == K_ACK:
+                err = payload[1:].decode("utf-8", errors="replace") or "对端拒收"
+                break
+            else:
+                err = f"意外的帧 {kind}"
+                break
+        if cur_fh is not None:
+            try:
+                cur_fh.close()
+            except OSError:
+                pass
+            cur_fh = None
+        try:
+            send_frame(sock, K_ACK,
+                       (b"\x01" if ok else b"\x00") +
+                       (b"ok" if ok else err.encode("utf-8")[:200]))
+        except OSError:
+            pass
+        dt = max(1e-6, time.monotonic() - t0)
+        if ok:
+            try:
+                print(f"[clip] 拉取完成 {got / 1048576:.1f} MB 用时 {dt:.1f}s",
+                      flush=True)
+            except Exception:  # noqa: BLE001
+                pass
+        return ok, ("ok" if ok else err)
+    except OSError as exc:
+        return False, f"拉取中断: {exc}"
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+cb.set_files_hooks(rendered=_on_files_rendered, cleared=_on_files_cleared,
+                   prepare=_on_files_prepare)
 
 
 # --- 接收 -------------------------------------------------------------
@@ -427,6 +604,8 @@ class ClipInbox(_BoundThread):
         clip = bytearray()
         clip_total: int | None = None
         manifest: list[dict] = []
+        doc = {"files": [], "total": 0, "id": ""}
+        fid = ""
         batch_dir = os.path.join(
             self.recv_root,
             time.strftime("%Y%m%d-%H%M%S") +
@@ -468,11 +647,16 @@ class ClipInbox(_BoundThread):
                     if files_raw:
                         doc = cb.unpack_file_manifest(files_raw)
                         manifest = doc["files"]
+                        fid = doc.get("id", "")
                     if items:
                         print(f"[clip] 收到 {cb.describe(items)} / "
                               f"{len(clip)} 字节", flush=True)
                         self._emit(items)
                         self.stats["payloads"] += 1
+                elif kind == K_PULL:
+                    # 对端粘贴时来拉文件(0.5.16「粘贴才传」) —— 发完即止
+                    self._serve_pull(conn, payload)
+                    return
                 elif kind == K_FILE_START:
                     idx, size = struct.unpack("<HQ", payload[:10])
                     if idx >= len(manifest) or size > self.max_files:
@@ -512,7 +696,9 @@ class ClipInbox(_BoundThread):
                     ok = True
                     break
             if ok:
-                send_frame(conn, K_ACK, b"\x01" + b"ok")
+                # ★ ACK 放到落盘/登记/emit **之后** 再发: 对端收到 ACK 就返回,
+                #   若先 ACK 再处理, 调用方立刻读 last_recv_dir / 回调时还没准备好
+                #   (0.5.16 加懒加载时暴露的竞态, 老测试也偶发)。
                 if saved:
                     self.stats["file_sets"] += 1
                     self.stats["files"] += len(saved)
@@ -524,6 +710,25 @@ class ClipInbox(_BoundThread):
                     # 先登记(等粘贴落位后清), 再 emit(emit 里会把路径放上剪贴板)
                     register_pending_batch(batch_dir, saved)
                     self._emit({cb.FMT_FILES: cb.pack_paths(saved)})
+                elif manifest:
+                    # ★ 0.5.16「粘贴才传」: 只来了清单 —— 把"将来会落地"的路径
+                    #   挂上剪贴板(延迟渲染); 文件等用户粘贴时才去对端拉。
+                    paths = []
+                    for e in manifest:
+                        rel = sanitize_relpath(e.get("name", ""))
+                        if rel:
+                            paths.append(os.path.join(batch_dir,
+                                                      *rel.split("/")))
+                    if paths:
+                        self.stats["lazy_sets"] = \
+                            self.stats.get("lazy_sets", 0) + 1
+                        print(f"[clip] 收到清单 {len(paths)} 个文件"
+                              f"({doc.get('total', 0)} 字节) — 粘贴时再拉取",
+                              flush=True)
+                        register_lazy_batch(batch_dir, paths, fid,
+                                            _PEER_HOST, manifest)
+                        self._emit({cb.FMT_FILES: cb.pack_paths(paths)})
+                send_frame(conn, K_ACK, b"\x01" + b"ok")
             else:
                 send_frame(conn, K_ACK, b"\x00" + (self.last_error or "失败")
                            .encode("utf-8")[:200])
@@ -543,6 +748,60 @@ class ClipInbox(_BoundThread):
                     cur_fh.close()
                 except OSError:
                     pass
+
+    def _serve_pull(self, conn: socket.socket, payload: bytes) -> None:
+        """对端粘贴时来拉文件(0.5.16) —— 把这份清单的源文件按帧发过去。"""
+        fid = payload.decode("utf-8", errors="replace").strip()
+        entries = lookup_outgoing(fid)
+        if not entries:
+            try:
+                send_frame(conn, K_ACK,
+                           b"\x00" + "清单已过期(请重新复制)".encode("utf-8"))
+            except OSError:
+                pass
+            return
+        total = sum(int(e.get("size", 0)) for e in entries)
+        print(f"[clip] 对端粘贴 → 按需发送 {len(entries)} 个文件"
+              f"({total / 1048576:.1f} MB)", flush=True)
+        t0 = time.monotonic()
+        sent = 0
+        try:
+            for idx, e in enumerate(entries):
+                src = e.get("src")
+                size = int(e.get("size", 0))
+                if not src or not os.path.exists(src):
+                    send_frame(conn, K_ACK,
+                               b"\x00" + ("源文件已不存在(可能被移动或删除): "
+                                            + str(e.get("name") or src))
+                               .encode("utf-8")[:150])
+                    return
+                send_frame(conn, K_FILE_START, struct.pack("<HQ", idx, size))
+                with open_shared_read(src) as fh:
+                    left = size
+                    while left > 0:
+                        piece = fh.read(min(CHUNK, left))
+                        if not piece:
+                            break
+                        send_frame(conn, K_FILE_DATA, piece)
+                        left -= len(piece)
+                        sent += len(piece)
+                if left > 0:
+                    send_frame(conn, K_ACK,
+                               b"\x00" + "源文件读不满".encode("utf-8"))
+                    return
+                send_frame(conn, K_FILE_END)
+            send_frame(conn, K_DONE)
+            fr = read_frame(conn)
+            ok = bool(fr and fr[0] == K_ACK and fr[1][:1] == b"\x01")
+            dt = max(1e-6, time.monotonic() - t0)
+            if ok:
+                print(f"[clip] 按需发送完成 {sent / 1048576:.1f} MB "
+                      f"用时 {dt:.1f}s", flush=True)
+            else:
+                print(f"[clip] !! 按需发送未确认({sent / 1048576:.1f} MB)",
+                      flush=True)
+        except OSError as exc:
+            print(f"[clip] !! 按需发送中断: {exc}", flush=True)
 
     def _emit(self, payload: dict) -> None:
         if self._on_payload is None or not payload:

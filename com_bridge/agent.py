@@ -1708,7 +1708,8 @@ class Agent:
           * 防回环: 自己写进去的不能再发出去。
         """
         from .clipboard_sync import ClipboardSync
-        from .clip_transfer import ClipInbox, ClipOutbox
+        from .clip_transfer import ClipInbox, ClipOutbox, set_peer_host
+        set_peer_host(host)          # 粘贴拉取时连对端的 CLIPBOARD_PORT
 
         if self._clip_rx is None:
             try:
@@ -1750,10 +1751,10 @@ class Agent:
             tx.put(blob)
 
     def _on_local_files(self, blob: bytes, entries: list) -> None:
-        """本机复制了文件/文件夹 -> 剪贴板内容(带清单) + 文件内容一起发。"""
+        """本机复制了文件/文件夹 -> 只发清单(0.5.16 粘贴才传); 文件等对端来拉。"""
         tx = self._clip_tx
         if tx is not None:
-            tx.put(blob, entries)
+            tx.put(blob)
 
     def _on_clipboard_recv(self, payload: dict) -> None:
         """收到主机的剪贴板 -> 写进本机(写前登记自写标记防回环)。"""
