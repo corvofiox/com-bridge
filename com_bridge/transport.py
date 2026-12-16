@@ -963,6 +963,14 @@ class ControlServer(_BoundThread):
         offset = client_clock - server_clock
     """
 
+    # ★★ 会话空闲超时(秒): 对端每 5s 一次 SYNC 对时; 超过这个时长既没有
+    #   数据也没有正常关闭 -> 判为"半开连接", 主动结束会话回到 accept。
+    #   2026-12-16 用户实测: 12:50 路由/NAT 路径变化导致一条连接半开,
+    #   旧实现 recv 超时后 `continue` 永远不退出, 而 accept 在同一线程
+    #   里 -> 之后 80 多分钟 agent 每 5s 重连都失败("agent 已连接"再也
+    #   没出现), 只能重启服务端。15s = 3 次 SYNC 都没来, 必然已死。
+    IDLE_TIMEOUT_S = 15.0
+
     def __init__(self, port: int = CONTROL_PORT, name: str = "server",
                  caps: dict | None = None, on_sync=None, on_client=None,
                  on_shape=None):
@@ -1024,6 +1032,12 @@ class ControlServer(_BoundThread):
                     pass
             try:
                 self._serve(conn)
+            except Exception:  # noqa: BLE001
+                # ★ 单次要话里的任何异常都不得杀死 accept 线程(2026-12-16):
+                #   线程一死, 监听 socket 还在(看起来仍 Listen), 但再也没人
+                #   accept —— 新的 agent 连接全被挡在 backlog 外, 控制通道
+                #   永久卡死。这里吞掉异常让循环回到 accept。
+                pass
             finally:
                 try:
                     conn.close()
@@ -1071,17 +1085,29 @@ class ControlServer(_BoundThread):
                              % (PROTOCOL_MAJOR, self.negotiated_minor))
             except OSError:
                 return
-        # 协商完成, 恢复常规读超时
-        conn.settimeout(10.0)
+        # 协商完成, 恢复常规读超时。读超时同时充当空闲检测的检查节拍,
+        # 所以不超过 IDLE_TIMEOUT_S(默认 10s)。
+        conn.settimeout(min(10.0, self.IDLE_TIMEOUT_S))
+        last_rx = time.monotonic()
         while not self._stop.is_set():
             try:
                 chunk = conn.recv(4096)
             except (socket.timeout, TimeoutError):
+                # ★ 不能无限 continue: 半开连接(对端已消失但没发 FIN)会让
+                #   recv 一直超时, 而 accept 在本线程里 -> 整个控制通道永久
+                #   卡死(2026-12-16 真实踩到, 80 分钟重连不进)。对端每 5s
+                #   一次 SYNC, 空闲超过 IDLE_TIMEOUT_S 必是死连接, 关会话
+                #   回到 accept 等它重连。
+                if time.monotonic() - last_rx >= self.IDLE_TIMEOUT_S:
+                    print(f"[server] 控制通道 {self.IDLE_TIMEOUT_S:.0f}s "
+                          f"无数据(半开连接) -> 关闭会话, 等待重连", flush=True)
+                    break
                 continue
             except OSError:
                 break
             if not chunk:
                 break
+            last_rx = time.monotonic()
             buf += chunk
             while b"\n" in buf:
                 line, _, buf = buf.partition(b"\n")
@@ -1101,7 +1127,10 @@ class ControlServer(_BoundThread):
                     self._last_t1 = t1
                     self._last_t2 = t2
                     self._last_t3 = t3
-                    conn.sendall(b"SYNCREPLY %d %d %d\n" % (t1, t2, t3))
+                    try:
+                        conn.sendall(b"SYNCREPLY %d %d %d\n" % (t1, t2, t3))
+                    except OSError:
+                        break
                     if self._on_sync is not None:
                         try:
                             self._on_sync(self.client_clock.offset_us)
