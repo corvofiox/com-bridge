@@ -88,14 +88,15 @@ class ClipboardSync:
         seq = cb.sequence_number()
         if seq == self._last_seq:
             return
-        self._last_seq = seq
         # ★ 防回环(第一道, Deskflow 的所有权标记): 是我们写的就整轮跳过
         if cb.is_owned_by_us():
+            self._last_seq = seq
             self.stats["skipped_self"] = \
                 self.stats.get("skipped_self", 0) + 1
             return
         # 第二道兜底: 时间窗(标记可能被别的程序清掉)
         if time.monotonic() < self._self_write_until:
+            self._last_seq = seq
             self.stats["skipped_self"] = \
                 self.stats.get("skipped_self", 0) + 1
             return
@@ -104,12 +105,17 @@ class ClipboardSync:
         if self._on_files is not None:
             paths = cb.sample_files()
             if paths:
+                self._last_seq = seq      # ★ 0.5.23: 真读到内容才提交 seq
                 self._send_files(paths)
                 return
 
         payload = cb.sample()
         if not payload:
+            # ★ 0.5.23: 读不到内容(剪贴板被别的程序占着 / 空)时**不提交 seq** ——
+            #   下一轮重试。之前一开始就把 seq 记下了, 剪贴板忙那一刻的复制
+            #   会被永久丢掉(序列号不再变, 永远不再采到)。
             return
+        self._last_seq = seq
         if sum(len(v) for v in payload.values()) > cb.MAX_PAYLOAD:
             self.stats["skipped_big"] = self.stats.get("skipped_big", 0) + 1
             return
@@ -121,11 +127,13 @@ class ClipboardSync:
             self.stats["skipped_same"] = \
                 self.stats.get("skipped_same", 0) + 1
             return
-        self._last_hash = h
         try:
             print(f"[clip] 发送 {cb.describe(payload)} / "
                   f"{len(blob)} 字节", flush=True)
             self._on_copy(blob)
+            # ★ 0.5.23: 发送成功后才记哈希 —— 之前先记后发, 回调抛异常时
+            #   这份内容再也不会重发(下次同内容被 skipped_same 丢掉)。
+            self._last_hash = h
             self.stats["sent"] = self.stats.get("sent", 0) + 1
         except Exception:  # noqa: BLE001
             self.stats["errors"] = self.stats.get("errors", 0) + 1

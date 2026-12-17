@@ -455,8 +455,8 @@ class LoopbackRenderer:
           修法: 把 remainder 暂存起来, 下一轮**优先写它**。
           这样任何数据都不会丢, 只是延后一轮写入。
         """
-        if self._rc is None:
-            return 0
+        if self._rc is None or self._ac is None:
+            return 0                    # 0.5.23: stop() 会把 _ac 置 None
         # 先把上一轮没写完的尾部接上
         if self._pending:
             pcm = self._pending + pcm
@@ -469,6 +469,11 @@ class LoopbackRenderer:
         n = min(frames, avail)
         if n <= 0:
             # 一点空间都没有: 整段留到下一轮(不能丢)
+            # ★ 0.5.23: 但要有上限 —— 设备卡死时每轮都会再塞进来, 之前内存
+            #   无限涨且 _pending+pcm 拼接是 O(n^2)。
+            cap = max(self.buffer_frames * self.block_align * 4, 1 << 20)
+            if len(pcm) > cap:
+                pcm = pcm[-cap:]
             self._pending = pcm
             return 0
         ptr = self._rc.GetBuffer(n)
@@ -1092,6 +1097,8 @@ class AlignedStreamBuffer:
                 chunks.append(pcm)
                 frames += n
                 self._buf.popleft()
+        if not chunks:                     # 0.5.23: max_frames<=0 时别 IndexError
+            return None
         merged = b"".join(chunks) if len(chunks) > 1 else chunks[0]
         self.frames_out += len(merged) // self.block_align
         return merged

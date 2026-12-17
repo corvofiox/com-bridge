@@ -57,7 +57,7 @@ def test_release_focus_called_on_server_start():
 
     只在 server 角色调用: agent 在副机, 不需要吞键, 也不该干扰用户。
     """
-    src = _strip_comments(inspect.getsource(gui_mod.ComBridgeGui._poll))
+    src = _strip_comments(inspect.getsource(gui_mod.ComBridgeGui._poll_body))
     assert "_release_focus_for_hook" in src, \
         "server 启动后必须放弃焦点, 否则键盘钩子失效"
     idx = src.index("_release_focus_for_hook")

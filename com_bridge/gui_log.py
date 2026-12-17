@@ -164,24 +164,30 @@ class _TimestampedStream:
     def __init__(self, inner) -> None:
         self._inner = inner
         self._buf = ""
+        # ★ 0.5.23: 多个工作线程(server/agent/音频/剪贴板…)会同时 print 进同一个
+        #   流; 不加锁时 _buf 拼接/切行会交错, 行会串位甚至丢, 还可能撞坏
+        #   TextIOWrapper。加一把锁把"缓冲+写出一行"做成原子。
+        self._lock = threading.Lock()
 
     def write(self, s: str) -> int:
-        self._buf += s
-        while "\n" in self._buf:
-            line, self._buf = self._buf.split("\n", 1)
-            ts = time.strftime("%H:%M:%S") + f".{int(time.time() * 1000) % 1000:03d}"
-            self._inner.write(f"{ts}  {line}\n")
+        with self._lock:
+            self._buf += s
+            while "\n" in self._buf:
+                line, self._buf = self._buf.split("\n", 1)
+                ts = time.strftime("%H:%M:%S") + f".{int(time.time() * 1000) % 1000:03d}"
+                self._inner.write(f"{ts}  {line}\n")
         return len(s)
 
     def flush(self) -> None:
-        if self._buf:
-            ts = time.strftime("%H:%M:%S") + f".{int(time.time() * 1000) % 1000:03d}"
-            self._inner.write(f"{ts}  {self._buf}\n")
-            self._buf = ""
-        try:
-            self._inner.flush()
-        except Exception:  # noqa: BLE001
-            pass
+        with self._lock:
+            if self._buf:
+                ts = time.strftime("%H:%M:%S") + f".{int(time.time() * 1000) % 1000:03d}"
+                self._inner.write(f"{ts}  {self._buf}\n")
+                self._buf = ""
+            try:
+                self._inner.flush()
+            except Exception:  # noqa: BLE001
+                pass
 
     def isatty(self) -> bool:
         return False
@@ -212,7 +218,9 @@ def install() -> str | None:
     try:
         global _live_path
         path = os.path.join(_log_dir(), "com-bridge-gui.log")
-        _live_path = path
+        # ★ 0.5.23: _live_path 不能在 dup2 **之前**设 —— 否则这里的 rotate_if_big
+        #   会走 _truncate_live → os.ftruncate(1, 0) 截的是调用方原来的 stdout
+        #   (console 重定向到文件时直接把它清空), 日志文件本身反倒没截。
         rotate_if_big(path)
         # 追加一段启动分隔, 方便按会话检索
         with open(path, "a", encoding="utf-8", errors="replace") as f:
@@ -223,6 +231,7 @@ def install() -> str | None:
         os.dup2(fd, 2)          # stderr
         if fd > 2:
             os.close(fd)
+        _live_path = path          # 现在 fd1 已指向日志文件, 之后截断才安全
         # ★★ 只 dup2 **不够**: --noconsole 下 Python 启动时把
         #   sys.stdout/stderr 初始化为 **None**(无控制台), print
         #   根本不走 fd 1 —— 实测 10 个 GUI 会话只有分隔行、角色

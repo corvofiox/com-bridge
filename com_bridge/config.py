@@ -21,12 +21,19 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
+import threading
 import time
 
 # 配置版本: 将来结构变化时用于迁移/丢弃旧配置
 CONFIG_VERSION = 1
+
+# ★ 0.5.23: load-modify-save 的读改写要互斥 —— 后台 UpdateCheck 线程会调
+#   update() 写缓存, 同时主线程 mark_running/mark_stopped 也改同一份文件,
+#   不加锁时最后写入的会把 was_running/role/server_host 覆盖回去。
+_LOCK = threading.RLock()
 
 _DEFAULTS = {
     "version": CONFIG_VERSION,
@@ -77,11 +84,18 @@ def load() -> dict:
         if data.get("version") != CONFIG_VERSION:
             data.pop("version", None)
         for k, v in _DEFAULTS.items():
-            if k in data and isinstance(data[k], type(v)):
-                cfg[k] = data[k]
-            elif k in data and isinstance(v, float) and isinstance(
-                    data[k], (int, float)):
-                cfg[k] = float(data[k])       # int 也接受, 统一成 float
+            if k not in data:
+                continue
+            dv = data[k]
+            if isinstance(v, float):
+                # ★ 0.5.23: NaN/Infinity 是 json 合法词, 进来会毒化音频数学,
+                #   还会让界面构建 _fmt_num(nan) 抛异常(启动不了)。bool 也不算数。
+                if isinstance(dv, (int, float)) and not isinstance(dv, bool):
+                    fv = float(dv)
+                    if math.isfinite(fv):
+                        cfg[k] = fv           # int 也接受, 统一成 float
+            elif isinstance(dv, type(v)):
+                cfg[k] = dv
         return cfg
     except (OSError, ValueError, TypeError):
         return cfg
@@ -101,7 +115,9 @@ def save(cfg: dict) -> bool:
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, indent=2)
+                # allow_nan=False: 绝不把 NaN/Infinity 写进配置(下次读回来毒化)
+                json.dump(payload, f, ensure_ascii=False, indent=2,
+                          allow_nan=False)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, path)
@@ -112,7 +128,7 @@ def save(cfg: dict) -> bool:
                 except OSError:
                     pass
         return True
-    except OSError:
+    except (OSError, ValueError, TypeError):
         return False
 
 
@@ -122,15 +138,16 @@ def mark_running(role: str, side: str, jitter_ms: float,
 
     下次进程启动时若看到 was_running=True, 就自动按这些参数连接。
     """
-    cfg = load()
-    cfg.update({
-        "role": role,
-        "side": side,
-        "jitter_ms": float(jitter_ms),
-        "server_host": server_host or "",
-        "was_running": True,
-    })
-    return save(cfg)
+    with _LOCK:
+        cfg = load()
+        cfg.update({
+            "role": role,
+            "side": side,
+            "jitter_ms": float(jitter_ms),
+            "server_host": server_host or "",
+            "was_running": True,
+        })
+        return save(cfg)
 
 
 def mark_stopped() -> bool:
@@ -139,17 +156,19 @@ def mark_stopped() -> bool:
     ★ 这是"记忆启动状态"的关键语义: 用户点了停止, 说明他不想再连了,
       下次启动就不该自动连。与"直接关窗口/崩溃退出"区分开。
     """
-    cfg = load()
-    cfg["was_running"] = False
-    cfg["last_exit"] = time.time()
-    return save(cfg)
+    with _LOCK:
+        cfg = load()
+        cfg["was_running"] = False
+        cfg["last_exit"] = time.time()
+        return save(cfg)
 
 
 def mark_exit_keeping_state() -> bool:
     """进程退出时调用(不改变 was_running): 只记录退出时间。"""
-    cfg = load()
-    cfg["last_exit"] = time.time()
-    return save(cfg)
+    with _LOCK:
+        cfg = load()
+        cfg["last_exit"] = time.time()
+        return save(cfg)
 
 
 def should_autostart() -> bool:
@@ -159,11 +178,12 @@ def should_autostart() -> bool:
 
 def update(**kwargs) -> bool:
     """更新任意已知字段(角色切换/IP 输入等即时保存)。"""
-    cfg = load()
-    for k, v in kwargs.items():
-        if k in _DEFAULTS:
-            cfg[k] = v
-    return save(cfg)
+    with _LOCK:
+        cfg = load()
+        for k, v in kwargs.items():
+            if k in _DEFAULTS:
+                cfg[k] = v
+        return save(cfg)
 
 
 def default_host_for_autostart() -> str:

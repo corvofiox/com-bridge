@@ -135,13 +135,28 @@ def test_outgoing_registry_bounded():
     assert ct.lookup_outgoing(f"fid{ct._OUTGOING_MAX + 4}") is not None
 
 
-def test_is_paste_gesture_window(monkeypatch):
-    """0.5.19: 右键后 0.8s 内的读剪贴板 = 菜单读, 不算粘贴。"""
-    monkeypatch.setattr(ct, "_rbutton_down_now", lambda: False)
-    ct._last_rclick = time.monotonic()
-    assert ct._is_paste_gesture() is False
+def test_is_paste_gesture_requires_real_gesture(monkeypatch):
+    """0.5.24: 只有真实手势(Ctrl+V / 右键菜单里点左键)才算粘贴。
+
+    交互会话探针实测: 资源管理器在剪贴板一变就(5ms 后)来读 CF_HDROP,
+    若"不是右键就算粘贴"会把这种窥屏读当成用户粘贴(自动拉取/弹窗/锁剪贴板)。
+    """
+    monkeypatch.setattr(ct, "_keys_now",
+                        lambda: (False, False, False, False, False, False))
+    ct._last_rclick = ct._last_lclick = ct._last_vpaste = 0.0
+    assert ct._is_paste_gesture() is False, "没手势(资源管理器窥屏读)不算粘贴"
+    ct._last_vpaste = time.monotonic()
+    assert ct._is_paste_gesture() is True, "刚按过 Ctrl+V → 粘贴"
+    ct._last_vpaste = 0.0
+    now = time.monotonic()
+    ct._last_rclick = now - 1.0
+    ct._last_lclick = now - 0.1
+    assert ct._is_paste_gesture() is True, "右键后点左键(菜单里点粘贴) → 粘贴"
+    ct._last_rclick = now - 10.0
+    assert ct._is_paste_gesture() is False, "左键与右键隔了 10s → 不算"
     ct._last_rclick = 0.0
-    assert ct._is_paste_gesture() is True
+    ct._last_lclick = now - 0.05
+    assert ct._is_paste_gesture() is False, "没有右键、只有左键 → 不算"
 
 
 def test_window_shows_only_on_real_paste(tmp_path, monkeypatch):
@@ -212,3 +227,59 @@ def test_new_manifest_cancels_and_cleans_previous_pull(tmp_path, monkeypatch):
     with ct._PENDING_LOCK:
         assert str(b1) not in ct._PENDING
     _clear_pending()
+
+
+def test_pull_worker_exception_clears_pulling(tmp_path, monkeypatch):
+    """0.5.23: _pull_batch 抛异常时不能把 pulling 卡在 True —— 否则之后每次
+    粘贴都会在 _wait_pull 里干等(最长 1 小时)。"""
+    b = tmp_path / "batch_exc"
+    paths = [str(b / "z.bin")]
+    ct.register_lazy_batch(str(b), paths, "fex", "127.0.0.1",
+                           [{"name": "z.bin", "size": 4}])
+
+    def boom(*a, **k):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(ct, "_pull_batch", boom)
+    ct._start_pull_async(str(b))
+    for _ in range(200):
+        with ct._PENDING_LOCK:
+            st = ct._PENDING.get(str(b)) or {}
+        if not st.get("pulling"):
+            break
+        time.sleep(0.02)
+    with ct._PENDING_LOCK:
+        st = ct._PENDING.get(str(b)) or {}
+    assert st.get("pulling") is False, "异常后 pulling 仍为 True"
+    assert not st.get("fetched")
+    _clear_pending()
+
+
+def test_pull_files_rejects_short_file_start(tmp_path):
+    """0.5.23: 畸形 K_FILE_START(payload < 10 字节) → 返回失败而不是 struct.error。"""
+    import socket
+    import threading
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+
+    def serve():
+        conn, _ = srv.accept()
+        try:
+            ct.read_frame(conn)                    # K_PULL
+            ct.send_frame(conn, ct.K_FILE_START, b"abcd")   # 太短
+        finally:
+            conn.close()
+            srv.close()
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    try:
+        ok, msg = ct.pull_files(
+            "127.0.0.1", port, "f", [{"name": "a.bin", "size": 10}],
+            str(tmp_path / "b1"))
+        assert ok is False and "文件帧头部非法" in msg, msg
+    finally:
+        t.join(2)
+        _clear_pending()

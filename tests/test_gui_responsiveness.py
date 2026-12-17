@@ -285,7 +285,7 @@ def test_log_backlog_preserved_when_window_closed():
     于是日志窗口从未打开时**所有日志被取出直接丢掉** ——
     托盘启动失败、启动报错这些关键信息全部消失, 无从查证。
     """
-    poll_src = inspect.getsource(gui_mod.ComBridgeGui._poll)
+    poll_src = inspect.getsource(gui_mod.ComBridgeGui._poll_body)
     assert "_log_backlog" in poll_src, "必须先存进主窗口缓冲"
     # 只看可执行代码行(注释里也会提到这些名字, 不能参与比较)
     code = [ln for ln in poll_src.splitlines()

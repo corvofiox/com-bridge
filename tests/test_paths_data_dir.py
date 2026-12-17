@@ -75,3 +75,25 @@ def test_migrate_copies_legacy_config(monkeypatch, tmp_path):
     assert loaded["role"] == "agent"
     assert loaded["server_host"] == "192.168.10.12"
     assert os.path.exists(appdir / "data" / "config.json")
+
+
+def test_data_dir_is_cached(monkeypatch, tmp_path):
+    """0.5.23: data_dir() 结果要缓存 —— 之前每次调用都做 mkdir + 写/删
+    .write_test(日志每行都走 data_dir), 既浪费 IO 又会因并发 remove 误判不可写。"""
+    monkeypatch.delenv(paths.ENV_DATA_DIR, raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "lad2"))
+    appdir = tmp_path / "app1"
+    appdir.mkdir()
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(appdir / "com-bridge-gui.exe"))
+    calls = {"n": 0}
+    orig = paths._is_writable
+
+    def counting(d):
+        calls["n"] += 1
+        return orig(d)
+
+    monkeypatch.setattr(paths, "_is_writable", counting)
+    assert paths.data_dir() == str(appdir / "data")
+    assert paths.data_dir() == str(appdir / "data")
+    assert calls["n"] == 1, "data_dir 没缓存(每次调用都写测试文件)"

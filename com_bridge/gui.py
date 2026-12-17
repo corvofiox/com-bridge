@@ -13,6 +13,7 @@ PySide6 会让 exe 涨到 100MB+。定位是"配置 + 状态监视"窗口, 不�
 
 from __future__ import annotations
 
+import math
 import queue
 import sys
 import threading
@@ -68,22 +69,24 @@ class _TeeStdout:
         self._original = original
         self._sink = sink
         self._buf = ""
+        self._lock = threading.Lock()      # 0.5.23: 多线程 print 时护住 _buf
 
     def write(self, text: str) -> int:
-        # original 可能为 None(窗口化 exe), 这里必须容错
-        if self._original is not None:
-            try:
-                self._original.write(text)
-            except (AttributeError, ValueError, OSError):
-                pass
-        self._buf += text
-        while "\n" in self._buf:
-            line, _, self._buf = self._buf.partition("\n")
-            if line.strip():
+        with self._lock:
+            # original 可能为 None(窗口化 exe), 这里必须容错
+            if self._original is not None:
                 try:
-                    self._sink.put_nowait(line)
-                except queue.Full:
+                    self._original.write(text)
+                except (AttributeError, ValueError, OSError):
                     pass
+            self._buf += text
+            while "\n" in self._buf:
+                line, _, self._buf = self._buf.partition("\n")
+                if line.strip():
+                    try:
+                        self._sink.put_nowait(line)
+                    except queue.Full:
+                        pass
         return len(text)
 
     def flush(self) -> None:
@@ -108,7 +111,12 @@ def _fmt_num(v) -> str:
         f = float(v)
     except (TypeError, ValueError):
         return str(v)
-    return str(int(f)) if f == int(f) else str(v)
+    if not math.isfinite(f):           # ★ 0.5.23: nan/inf 不能 int() 崩掉界面构建
+        return str(v)
+    try:
+        return str(int(f)) if f == int(f) else str(v)
+    except (ValueError, OverflowError):
+        return str(v)
 
 
 class ComBridgeGui:
@@ -191,7 +199,7 @@ class ComBridgeGui:
                 self.root.withdraw()
             except tk.TclError:
                 pass
-            self._log_q.put("[gui] 静默启动(开机自启): 主窗口不显示, "
+            self._put_log("[gui] 静默启动(开机自启): 主窗口不显示, "
                             "服务在托盘运行; 左键托盘图标可随时打开窗口")
             try:
                 from . import gui_log
@@ -230,7 +238,7 @@ class ComBridgeGui:
         host = str(cfg.get("server_host") or "")
         if role == "agent" and not host:
             # 副机没记过 IP -> 无法自动连, 明确提示而不是静默失败
-            self._log_q.put("!! 上次是在运行状态下退出的, 但没记录主电脑 IP,"
+            self._put_log("!! 上次是在运行状态下退出的, 但没记录主电脑 IP,"
                             " 请填写后点启动")
             return
         # 先让界面把配置区建好, 再触发启动
@@ -259,7 +267,7 @@ class ComBridgeGui:
                     grp.set_value(str(cfg["side"]))
         except Exception:  # noqa: BLE001
             pass
-        self._log_q.put("[gui] 上次为运行状态 -> 自动重连…")
+        self._put_log("[gui] 上次为运行状态 -> 自动重连…")
         self._on_start()
 
     # -- 布局 ----------------------------------------------------------
@@ -543,18 +551,18 @@ class ComBridgeGui:
                 if silent is None or silent is True:
                     return                      # 没有任务 / 已经是静默
                 if not elevated.is_elevated():
-                    self._log_q.put(
+                    self._put_log(
                         "[gui] 管理员权限任务是旧版登记的(会弹窗口)；"
                         "重新点一次「管理员权限」开关即可升级为静默")
                     return
                 rc = elevated._do_register()
                 if rc == 0:
-                    self._log_q.put(
+                    self._put_log(
                         "[gui] 管理员自启任务已升级为静默启动(下次开机不再弹窗口)")
                     print("[gui] 管理员自启任务已升级: 动作参数补上 --autostart",
                           flush=True)
                 else:
-                    self._log_q.put(
+                    self._put_log(
                         f"[gui] !! 管理员自启任务升级失败(退出码 {rc})")
             except Exception:                   # noqa: BLE001
                 pass
@@ -574,10 +582,8 @@ class ComBridgeGui:
                 return
             if not info or not info.get("newer"):
                 return
-            try:
-                self.root.after(0, lambda: self._on_update_found(info))
-            except Exception:                 # noqa: BLE001
-                pass
+            # ★ 0.5.23: 后台线程碰 tk 一律走 _post_ui(带 _closing 判断)
+            self._post_ui(lambda: self._on_update_found(info))
 
         threading.Thread(target=run, daemon=True, name="UpdateCheck").start()
 
@@ -597,7 +603,7 @@ class ComBridgeGui:
                     lambda _e: __import__("webbrowser").open(url))
         except Exception:                     # noqa: BLE001
             pass
-        self._log_q.put(
+        self._put_log(
             f"[gui] 发现新版本 v{ver}（当前 v{_app_version}）: {url}")
 
     # -- 布局小工具 ----------------------------------------------------
@@ -871,14 +877,21 @@ class ComBridgeGui:
     # -- 启动/停止 -----------------------------------------------------
 
     def _on_start(self) -> None:
-        if self._role is not None:
+        # ★ 0.5.23: 启动中(已有 _pending_role)也要挡住 —— 之前只判 _role(启动完成
+        #   后才赋值), 启动期间的第二次点击会并行起第二个 Server/Agent 抢端口/钩子。
+        if self._role is not None or self._pending_role is not None:
             return
         role_kind = self._role_var.get()
         is_agent = role_kind == "agent"
         try:
             jitter = float(self._jitter_var.get())
         except ValueError:
-            self._log_q.put("!! 延迟目标必须是数字")
+            self._put_log("!! 延迟目标必须是数字")
+            return
+        if not math.isfinite(jitter) or jitter <= 0:
+            # ★ 0.5.23: "nan"/"inf"/负数 之前能存进 config.json, 下次启动
+            #   _fmt_num(nan) -> int(nan) 直接崩, 程序再也起不来。
+            self._put_log("!! 延迟目标必须是正数")
             return
         # ★ 方位只在主电脑上配置(它会被下发给副机); 副机的配置区里根本
         #   没有这个框(见 _build_config_agent) —— 从根上杜绝"副机填了
@@ -886,7 +899,7 @@ class ComBridgeGui:
         side = self._side_var.get() if not is_agent else None
         host = self._host_var.get().strip() if is_agent else None
         if is_agent and not host:
-            self._log_q.put("!! 请先填写主电脑的 IP(在主电脑上用 ipconfig 查看)")
+            self._put_log("!! 请先填写主电脑的 IP(在主电脑上用 ipconfig 查看)")
             self._set_state("缺少主电脑 IP")
             return
         # 切换 stdout 重定向, 让角色的 print 进日志区
@@ -1309,40 +1322,46 @@ class ComBridgeGui:
             pass
 
         def worker() -> None:
-            from . import autostart
-            # ★ 0.4.14: 「开机自启」是**独立开关** —— 管理员权限开着时, 它
-            #   控制的是最高权限登录任务的 启用/禁用(Elevated task enable);
-            #   否则才是 HKCU Run 的普通自启。两种情况下都不改「管理员权限」。
-            admin_on = False
+            ok, msg = False, "未执行"
             try:
-                from . import elevated
-                admin_on = bool(elevated.task_exists())
-            except Exception:  # noqa: BLE001
+                from . import autostart
+                # ★ 0.4.14: 「开机自启」是**独立开关** —— 管理员权限开着时, 它
+                #   控制的是最高权限登录任务的 启用/禁用(Elevated task enable);
+                #   否则才是 HKCU Run 的普通自启。两种情况下都不改「管理员权限」。
                 admin_on = False
-            if admin_on:
                 try:
                     from . import elevated
-                    if elevated._do_set_enabled(want_on) == 0:
-                        ok, msg = True, (
-                            "已启用开机自启(管理员权限, 登录后静默启动)"
-                            if want_on else "已关闭开机自启")
-                    else:
-                        ok, msg = False, (
-                            "失败: 需要管理员权限(当前进程未提权) — "
-                            "请重启程序后再试")
-                except Exception as exc:  # noqa: BLE001
-                    ok, msg = False, f"失败: {exc}"
-            elif autostart.is_enabled() == want_on:
-                ok, msg = True, ("已是目标状态" if want_on else "已是关闭状态")
-            elif want_on:
-                ok, msg = autostart.enable()
-            else:
-                ok, msg = autostart.disable()
+                    admin_on = bool(elevated.task_exists())
+                except Exception:  # noqa: BLE001
+                    admin_on = False
+                if admin_on:
+                    try:
+                        from . import elevated
+                        if elevated._do_set_enabled(want_on) == 0:
+                            ok, msg = True, (
+                                "已启用开机自启(管理员权限, 登录后静默启动)"
+                                if want_on else "已关闭开机自启")
+                        else:
+                            ok, msg = False, (
+                                "失败: 需要管理员权限(当前进程未提权) — "
+                                "请重启程序后再试")
+                    except Exception as exc:  # noqa: BLE001
+                        ok, msg = False, f"失败: {exc}"
+                elif autostart.is_enabled() == want_on:
+                    ok, msg = True, ("已是目标状态" if want_on else "已是关闭状态")
+                elif want_on:
+                    ok, msg = autostart.enable()
+                else:
+                    ok, msg = autostart.disable()
+            except Exception as exc:  # noqa: BLE001
+                # ★ 0.5.23: 线程绝不能因异常直接死 —— 之前会让 _elev_toggling
+                #   永远停在 True, 开关再也按不动(界面一直"处理中…")。
+                ok, msg = False, f"失败: {exc}"
 
             def done() -> None:
                 self._elev_toggling = False
                 line = f"[自启] {msg}"
-                self._log_q.put(line)
+                self._put_log(line)
                 # 同时落盘: 用户报问题时这是唯一的现场证据
                 try:
                     from . import gui_log
@@ -1445,7 +1464,7 @@ class ComBridgeGui:
 
             def done() -> None:
                 line = f"[管理员权限] {msg}"
-                self._log_q.put(line)
+                self._put_log(line)
                 try:
                     from . import gui_log
                     gui_log.write_line(line)
@@ -1465,7 +1484,41 @@ class ComBridgeGui:
 
     # -- 状态轮询 ------------------------------------------------------
 
+    def _put_log(self, msg: str) -> None:
+        """非阻塞投递日志(0.5.23)。
+
+        队列是有界的(2000)且只有主线程在 _poll 里排空 —— 主线程自己用阻塞的
+        `put()` 时一旦队列满就永久卡死(自己排不了自己)。队列满就把行直接落
+        backlog(反正 _poll 也会往那里攒), 绝不阻塞调用方。
+        """
+        try:
+            self._log_q.put_nowait(msg)
+        except queue.Full:
+            try:
+                self._log_backlog.append(msg)
+                if len(self._log_backlog) > 4000:
+                    del self._log_backlog[:2000]
+            except Exception:  # noqa: BLE001
+                pass
+
     def _poll(self) -> None:
+        """0.5.23: 这一轮无论出什么异常, 都必须排上下一轮 ——
+        之前任何异常都会让 500ms 轮询链断掉(日志/状态/看门狗/浮窗全停摆)。"""
+        try:
+            self._poll_body()
+        except Exception as exc:  # noqa: BLE001
+            try:
+                self._log_q.put_nowait(
+                    f"[gui] !! _poll 异常: {type(exc).__name__}: {exc}")
+            except Exception:  # noqa: BLE001
+                pass
+        finally:
+            try:
+                self.root.after(500, self._poll)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _poll_body(self) -> None:
         # ★★★ 日志队列 -> 主窗口缓冲 -> 日志窗口
         #   踩过的坑(2026-10-19): 早先这里写的是
         #       if self._log_win is not None: self._log_win.append(line)
@@ -1495,6 +1548,9 @@ class ComBridgeGui:
                     self._set_hero_state("run")
                     self._stop_btn.set_enabled(True)
                     self._start_btn.set_enabled(False)
+                    # ★ 0.5.23: 启动期间点过"停止"时起的 _stop_thread 不能忘清 ——
+                    #   否则 _on_stop 永远在 "已经有一在停" 处 return, 再也停不掉。
+                    self._stop_thread = None
                     self._sync_tray(True)
                     # ★★★ 主电脑启动后必须**主动放弃窗口焦点** ——
                     #   本进程窗口是前台时, Windows 不会把键盘事件交给
@@ -1516,6 +1572,7 @@ class ComBridgeGui:
                     self._stop_btn.set_enabled(False)
                     self._sync_tray(False)
                     self._role_thread = None
+                    self._stop_thread = None
                 elif kind == "cancelled":
                     # 等待主电脑期间被用户取消 —— 不是错误
                     self._set_state("已取消")
@@ -1545,7 +1602,6 @@ class ComBridgeGui:
         except Exception:  # noqa: BLE001
             pass
 
-        self.root.after(500, self._poll)
 
     # -- 传输进度浮窗 ------------------------------------------------------
 
@@ -2032,7 +2088,7 @@ class ComBridgeGui:
             msg = (f"[gui] 托盘图标已就绪 ({detail})" if good else
                    f"!! 托盘图标未就绪: 启动={ok} {detail} "
                    f"(不影响服务运行, 但无法从托盘操作)")
-            self._log_q.put(msg)
+            self._put_log(msg)
             # ★ 同时写进磁盘日志: `_log_q` 只喂界面, 进程一结束就没了。
             #   用户报"托盘没图标"时, 我们需要**事后**能看到这一行。
             try:
@@ -2042,7 +2098,7 @@ class ComBridgeGui:
                 pass
         except Exception as exc:  # noqa: BLE001
             self._tray = None
-            self._log_q.put(f"!! 托盘创建失败: {exc}")
+            self._put_log(f"!! 托盘创建失败: {exc}")
             try:
                 from . import gui_log
                 gui_log.write_line(f"!! 托盘创建失败: {exc}")
@@ -2079,7 +2135,7 @@ class ComBridgeGui:
                 pass
             if not getattr(self, "_hide_hinted", False):
                 self._hide_hinted = True
-                self._log_q.put(
+                self._put_log(
                     "[gui] 窗口已隐藏 —— 程序仍在托盘运行(服务不受影响)。"
                     "要彻底退出: 右键托盘图标 -> 退出 Com Bridge。")
             return

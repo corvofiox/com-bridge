@@ -400,6 +400,29 @@ python -m com_bridge.loopback_test --seconds 12 --tone-hz 440
       (ClipRenderWnd 在独立线程 ClipRenderWnd 跑消息循环, 阻塞不影响 Tk 浮窗刷新)
     * 回归锁: `test_paste_waits_and_returns_true`、`test_prepare_never_blocks`。
 
+66. **0.5.23: 全量审查修复(2026-12-17)**。三路并行 code review + 自审, 共修 26 处:
+    * 剪贴板: pulling 卡死兜底 / 畸形帧长度守卫 / 超长数据拒收 / 句柄 finally 关闭 /
+      manifest 上限与完整性 / 取消删除原子化 / sanitize 非法字符 + _safe_dest /
+      read_frame 单帧上限 / _handle 重叠帧与失败批次清理 / clip_sync 不提前提交 seq 与哈希;
+    * 控制通道: connect 必须收 HELLOACK 且失败关 socket / 新连接清旧会话状态 /
+      beacon 防御 / _track_seq 迟到包算乱序 / hook 半装卸载;
+    * GUI/配置/日志/音频: _poll try/finally / _put_log 非阻塞 / 自启 worker 兜底 /
+      _on_start 防重入与 jitter 有限校验 / _stop_thread 复位 / _post_ui /
+      config NaN 与锁 / data_dir 缓存与原子迁移 / 日志流加锁与 _live_path 时序 /
+      audio 空指针与上限。
+    * 回归锁: tests/test_review_fixes_0_5_23.py, test_clip_lazy.py 新增 2 项,
+      test_paths_data_dir.py 新增 1 项。
+
+67. **0.5.24: 粘贴手势严格化(2026-12-17 用户实测)**。用户报: 复制后鼠标移到另一台
+    机器就直接弹传输窗; 一次粘贴贴不出文件、要等传输完了再贴一次。
+    * 交互会话探针(root 计划任务跑在用户会话里): `cb.apply({FMT_FILES})` 后 5-18ms,
+      `explorer.exe` 就来读 CF_HDROP(新增窗口也会读)。0.5.19 起"不是右键就算粘贴"
+      把这次窥屏读当成了用户粘贴 → `_mark_paste` + `_wait_pull` 阻塞 → 弹窗 + 剪贴板
+      被 explorer 那次打开的读锁住整个传输期 → 真的 Ctrl+V 贴不出 → 要贴第二次。
+    * 修: `_is_paste_gesture()` 只认 Ctrl+V/Shift+Insert 或"3s 内右键过 + 左键刚点";
+      `_on_files_prepare` 非手势 → 不拉取不阻塞; 真手势才拉 + 等 + 交 HDROP。
+    * 回归锁: tests/test_clip_lazy.py::test_is_paste_gesture_requires_real_gesture。
+
 
 ### 开机自启(静默, 不需要管理员)
 

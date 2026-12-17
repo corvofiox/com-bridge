@@ -258,5 +258,5 @@ class TestGuiWaitingWiring:
 
     def test_poll_handles_cancelled(self):
         from com_bridge.gui import ComBridgeGui
-        src = inspect.getsource(ComBridgeGui._poll)
+        src = inspect.getsource(ComBridgeGui._poll_body)
         assert '"cancelled"' in src

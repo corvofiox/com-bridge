@@ -77,14 +77,21 @@ class Beacon:
             d = json.loads(text)
         except (ValueError, TypeError):
             return None
-        if d.get("magic") != BEACON_MAGIC:
+        # ★ 0.5.23: 24800 是共用广播端口(Deskflow/Synergy 也发) —— 非本程序格式的
+        #   合法 JSON(列表/字符串/port 非数字) 不能把发现循环打崩。
+        if not isinstance(d, dict) or d.get("magic") != BEACON_MAGIC:
             return None
+        try:
+            port = int(d.get("port", CONTROL_PORT))
+        except (TypeError, ValueError):
+            port = CONTROL_PORT
+        caps = d.get("caps")
         return cls(
-            host=d.get("host", ""),
-            port=int(d.get("port", CONTROL_PORT)),
-            role=d.get("role", "server"),
-            name=d.get("name", ""),
-            caps=d.get("caps", {}) or {},
+            host=str(d.get("host", "") or ""),
+            port=port,
+            role=str(d.get("role", "server") or "server"),
+            name=str(d.get("name", "") or ""),
+            caps=caps if isinstance(caps, dict) else {},
         )
 
 
@@ -109,9 +116,12 @@ class BeaconAdvertiser(threading.Thread):
         beacon = Beacon(host=host, port=self.port, role="server", name=self.name,
                         caps=self.caps)
         payload = beacon.to_json().encode("utf-8")
+        sock = self._sock
         while not self._stop.wait(self.interval_s):
+            if self._sock is None or sock is None:
+                break                 # stop() 已关掉 socket (0.5.23: 别解引用 None)
             try:
-                self._sock.sendto(payload, ("255.255.255.255", DISCOVERY_PORT))
+                sock.sendto(payload, ("255.255.255.255", DISCOVERY_PORT))
             except OSError:
                 pass
 
@@ -359,6 +369,13 @@ class AudioReceiver(_BoundThread):
             self.last_seq = seq
             return
         delta = (seq - self.last_seq) & 0xFFFF
+        # ★ 0.5.23: 迟到的旧包(乱序, 只比 last_seq 小一点点)之前会被算成"大幅跳变"
+        #   → resync+1 且把 last_seq 往回拨, 下一包又被记成丢包(虚报)。
+        #   现在: 小幅回退(≤32)当乱序, 不动 last_seq、不算丢包。
+        back = (self.last_seq - seq) & 0xFFFF
+        if back and back <= 32 and delta > self.RESYNC_THRESHOLD:
+            self.dupes += 1
+            return
         if delta == 0:
             self.dupes += 1
         elif delta == 1:
@@ -853,19 +870,30 @@ class ControlClient:
         # ★ 协议版本协商(照搬 Deskflow 的 HelloBack): 回报本端版本。
         #   server 校验 major 相同才继续; 不匹配时会发 EVERSION 并断开,
         #   客户端能立刻看到"版本不兼容"而不是莫名超时。
+        # ★ 0.5.23: 必须真的收到 HELLOACK 才算连上 —— 之前对端 EOF/别的服务
+        #   回一行乱码也会 return True(拿着死连接继续跑); int(parts[2]) 遇到
+        #   畸形行还会抛 ValueError。失败一律关 socket 再 return False。
+        handshook = False
         try:
             self._send_line(f"HELLO {socket.gethostname()} "
                             f"{PROTOCOL_MAJOR} {PROTOCOL_MINOR}")
             reply = self._recv_line()
-            if reply.startswith("EVERSION"):
-                self.negotiated_minor = None
-                return False
             if reply.startswith("HELLOACK"):
                 parts = reply.split()
+                minor = PROTOCOL_MINOR
                 if len(parts) >= 3:
-                    self.negotiated_minor = min(
-                        PROTOCOL_MINOR, int(parts[2]))
+                    try:
+                        minor = min(PROTOCOL_MINOR, int(parts[2]))
+                    except ValueError:
+                        parts = []
+                if parts:          # 畸形 HELLOACK(非数字 minor) 按失败处理
+                    self.negotiated_minor = minor
+                    handshook = True
         except OSError:
+            handshook = False
+        if not handshook:
+            self.negotiated_minor = None
+            self.close()
             return False
         # 握手完成 -> 恢复正常超时(探测期用的是短超时)
         try:
@@ -1025,6 +1053,13 @@ class ControlServer(_BoundThread):
             except OSError:
                 break
             self.client_addr = addr
+            # ★ 0.5.23: 新连接先把上一会话的协商状态清干净 —— 之前 client_caps /
+            #   client_shape / negotiated_minor 一直沿用旧值: accept 时的
+            #   on_client 会拿着上一台机器的 caps(adv_host), on_shape 会回放旧几何。
+            self.client_caps = {}
+            self.client_shape = None
+            self.client_clock = ClockSync()
+            self.negotiated_minor = None
             if self._on_client is not None:
                 try:
                     self._on_client(addr, self.client_caps)

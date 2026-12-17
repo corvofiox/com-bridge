@@ -125,7 +125,7 @@ def test_renderer_no_gap_when_avail_zero():
     src = inspect.getsource(audio_mod.LoopbackRenderer.write)
     # 找到 n <= 0 的分支
     i = src.index("if n <= 0:")
-    seg = src[i:i + 300]
+    seg = src[i:i + 700]
     assert "_pending = pcm" in seg, \
         "空间为 0 时应把整段留到下一轮, 而不是丢弃"
 

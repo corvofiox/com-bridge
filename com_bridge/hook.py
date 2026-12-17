@@ -426,11 +426,30 @@ class LowLevelHook:
         """
         try:
             self._unhook_handles()
-            self._hook_mouse = user32.SetWindowsHookExW(
+            hk_m = user32.SetWindowsHookExW(
                 WH_MOUSE_LL, self._mouse_ref, None, 0)
-            self._hook_kbd = user32.SetWindowsHookExW(
+            hk_k = user32.SetWindowsHookExW(
                 WH_KEYBOARD_LL, self._kbd_ref, None, 0)
+            # ★ 0.5.23: 只装上一半也不能留 —— 半个钩子还活着(relay 时会吞事件),
+            #   但 installed=False 让调用方以为没装上; 异常路径也要把已装的卸掉,
+            #   否则那个句柄再也卸不掉(泄漏一个活钩子)。
+            if hk_m and hk_k:
+                self._hook_mouse = hk_m
+                self._hook_kbd = hk_k
+            else:
+                for h in (hk_m, hk_k):
+                    if h:
+                        try:
+                            user32.UnhookWindowsHookEx(h)
+                        except Exception:  # noqa: BLE001
+                            pass
+                self._hook_mouse = None
+                self._hook_kbd = None
         except Exception:  # noqa: BLE001
+            try:
+                self._unhook_handles()
+            except Exception:  # noqa: BLE001
+                pass
             self._hook_mouse = None
             self._hook_kbd = None
         ok = bool(self._hook_mouse and self._hook_kbd)

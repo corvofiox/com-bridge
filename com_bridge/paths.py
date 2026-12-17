@@ -48,20 +48,44 @@ def _is_writable(d: str) -> bool:
         return False
 
 
+_CACHE: dict = {}     # (env/frozen/exe/localappdata) -> 解析结果
+_CACHE_LOCK = __import__("threading").Lock()
+
+
 def data_dir() -> str:
-    """当前生效的数据根目录(保证已存在)。"""
+    """当前生效的数据根目录(保证已存在)。
+
+    ★ 0.5.23: 结果按 (env, frozen, exe目录, LOCALAPPDATA) 缓存 —— 之前**每次**
+      调用都做一次 mkdir + 写/删 .write_test: 日志每行都走 _log_dir() -> data_dir(),
+      既浪费磁盘 IO, 两个线程同时做时 os.remove 可能 FileNotFoundError 被当成
+      "不可写" → 偶发掉回 C 盘旧目录。缓存后只在键变化/目录被删时重算。
+    """
     env = os.environ.get(ENV_DATA_DIR)
+    lad = os.environ.get("LOCALAPPDATA", "")
+    frozen = bool(getattr(sys, "frozen", False))
+    exe_dir = os.path.dirname(sys.executable) if frozen else ""
+    key = (env, frozen, exe_dir, lad)
+    with _CACHE_LOCK:
+        hit = _CACHE.get(key)
+        if hit and os.path.isdir(hit):
+            return hit
     if env:
         os.makedirs(env, exist_ok=True)
-        return env
-    if getattr(sys, "frozen", False):
+        res = env
+    elif frozen:
         # 打包 exe: 程序所在目录下开一个 data 目录
-        cand = os.path.join(os.path.dirname(sys.executable), "data")
+        cand = os.path.join(exe_dir, "data")
         if _is_writable(cand):
-            return cand
-    old = legacy_dir()
-    os.makedirs(old, exist_ok=True)
-    return old
+            res = cand
+        else:
+            res = legacy_dir()
+            os.makedirs(res, exist_ok=True)
+    else:
+        res = legacy_dir()
+        os.makedirs(res, exist_ok=True)
+    with _CACHE_LOCK:
+        _CACHE[key] = res
+    return res
 
 
 def migrate_from_legacy() -> None:
@@ -79,7 +103,11 @@ def migrate_from_legacy() -> None:
         dst = os.path.join(new, "config.json")
         src = os.path.join(old, "config.json")
         if not os.path.exists(dst) and os.path.exists(src):
+            # ★ 0.5.23: 先写临时文件再 os.replace —— 之前直接 copy2, 拷贝中途
+            #   断电会留半个 config.json(之后 load 解析失败 → 记住的角色/IP 全丢)。
             import shutil
-            shutil.copy2(src, dst)
+            tmp = dst + ".tmp"
+            shutil.copy2(src, tmp)
+            os.replace(tmp, dst)
     except OSError:
         pass

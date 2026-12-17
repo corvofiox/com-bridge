@@ -288,7 +288,7 @@ def test_gui_logs_tray_status():
     src = inspect.getsource(gui_mod.ComBridgeGui._init_tray)
     assert "icon_detail" in src, "必须记录图标细节"
     assert "icon_ok" in src, "必须判断图标是否真的就绪"
-    assert "_log_q.put" in src, "状态必须进日志(用户可见)"
+    assert ("_log_q.put" in src or "_put_log" in src), "状态必须进日志(用户可见)"
 
 
 # --- 主窗口: X 只隐藏 / 托盘退出 ---------------------------------------
