@@ -478,9 +478,24 @@ class LoopbackRenderer:
         frames = len(pcm) // self.block_align
         if frames == 0:
             return 0
+        def _err_keep(msg: str) -> None:
+            """★ 0.5.28: 出错时把已合并的 pcm 存回 _pending(别把上一轮暂存丢了),
+            计数并限频打印(设备失效不该无声无息)。"""
+            try:
+                self.write_errors = getattr(self, "write_errors", 0) + 1
+                if self.write_errors <= 3 or self.write_errors % 200 == 0:
+                    print(f"[audio] !! 渲染写入异常#{self.write_errors}: {msg}",
+                          flush=True)
+            except Exception:  # noqa: BLE001
+                pass
+            cap = max(self.buffer_frames * self.block_align * 4, 1 << 20)
+            cap -= cap % self.block_align
+            self._pending = pcm[-cap:] if pcm else b""
+
         try:
             pad = self._ac.GetCurrentPadding()
-        except Exception:  # noqa: BLE001  ★ 0.5.27: 设备失效(COMError)别让渲染线程死
+        except Exception as exc:  # noqa: BLE001  ★ 0.5.27: 设备失效(COMError)别让渲染线程死
+            _err_keep(f"GetCurrentPadding: {exc}")
             return 0
         avail = self.buffer_frames - pad
         n = min(frames, avail)
@@ -501,7 +516,8 @@ class LoopbackRenderer:
             ctypes.memmove(ptr, pcm[: n * self.block_align],
                            n * self.block_align)
             self._rc.ReleaseBuffer(n, 0)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            _err_keep(f"GetBuffer/ReleaseBuffer: {exc}")
             return 0
         # ★ 没写完的尾部留到下一轮, 绝不丢弃
         if n < frames:

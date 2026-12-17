@@ -568,17 +568,12 @@ def _try_swallow_paste(via: str) -> bool:
     if cur_paths:
         for bd, st in _find_by_paths(cur_paths):
             if (st.get("lazy") and not st.get("fetched")
-                    and not st.get("failed")):
+                    and not st.get("failed") and not st.get("cancel")):
                 batch_dir = bd
                 break
     if batch_dir is None:
-        with _PENDING_LOCK:
-            for bd, st in _PENDING.items():
-                if (st.get("lazy") and not st.get("fetched")
-                        and not st.get("failed")):
-                    batch_dir = bd
-                    break
-    if batch_dir is None:
+        # ★ 0.5.28: 不再全表兜底扫描 —— 剪贴板已不是那批时乱吞 Ctrl+V(被吞的
+        #   批次可能已取消/在删, 不会补发); 只认当前剪贴板挂着的批次
         return False
     _mark_paste()
     _arm_autopaste(batch_dir)
@@ -710,7 +705,10 @@ def _is_paste_gesture() -> bool:
         if _last_lclick >= _last_rclick and \
                 (now - _last_lclick) <= _LCLICK_PASTE_WINDOW_S:
             return True
-        if lb and _last_lclick >= _last_rclick:
+        # ★ 0.5.28: 左键此刻正按着 = 20ms 轮询还没采到这次按下(实时兜底)。
+        #   外围已确认最近 6s 内有过右键, 不能再要求 _last_lclick 更新(它还是
+        #   右键之前的旧值 → 这个兜底恰好在该生效的竞态里失效)
+        if lb:
             return True
     return False
 
@@ -831,6 +829,10 @@ def _on_files_prepare(paths: list) -> bool:
         if not ok_wait:
             with _PENDING_LOCK:
                 st2 = _PENDING.get(batch_dir) or {}
+            if st2.get("fetched") and not st2.get("cancel"):
+                # ★ 0.5.28: 刚好在超时边界拉完 —— 数据已就绪, 直接给(否则这次
+                #   粘贴拿 NULL 且 worker 已经过了补发点 → 要再按一次)
+                return True
             if st2.get("pulling") and not st2.get("cancel"):
                 # ★ 0.5.26: 还在拉 → 别让 Explorer 干等(它等不了这么久,
                 #   等久了回来 SetClipboardData 会失败) → 本次放弃, 拉完补发
@@ -954,6 +956,8 @@ def pull_files(host: str, port: int, fid: str, manifest: list,
     got = 0
     cur_fh = None
     cur_left = 0
+    cur_idx = -1
+    done_idx: set = set()          # 0.5.28: 收完的清单下标(重复 FILE_END 不重复计)
     finished = 0                   # 完整收完(见过的 K_FILE_END)的文件数
     err = ""
     ok = False
@@ -978,6 +982,11 @@ def pull_files(host: str, port: int, fid: str, manifest: list,
                 if idx >= len(manifest):
                     err = "文件帧头部非法"
                     break
+                _want = int(manifest[idx].get("size", 0) or 0)
+                if int(size) != _want:
+                    # ★ 0.5.28: 帧内长度必须与清单声明一致
+                    err = "文件长度与清单不一致"
+                    break
                 rel = sanitize_relpath(manifest[idx].get("name", ""))
                 if not rel:
                     err = f"非法路径 {manifest[idx].get('name')!r}"
@@ -993,6 +1002,7 @@ def pull_files(host: str, port: int, fid: str, manifest: list,
                             exist_ok=True)
                 cur_fh = open(dest, "wb")
                 cur_left = int(size)
+                cur_idx = idx
             elif kind == K_FILE_DATA:
                 if cur_fh is None:
                     err = "文件数据先于头部"
@@ -1008,13 +1018,18 @@ def pull_files(host: str, port: int, fid: str, manifest: list,
                     break
                 _prog_update(got, t0, tok)
             elif kind == K_FILE_END:
-                if cur_fh is not None:
-                    cur_fh.close()
-                    cur_fh = None
+                if cur_fh is None:
+                    # ★ 0.5.28: 重复 FILE_END 会让 finished 虚增 → 缺文件的清单
+                    #   也能过 K_DONE 校验
+                    err = "意外的 FILE_END"
+                    break
+                cur_fh.close()
+                cur_fh = None
                 if cur_left > 0:
                     err = f"文件长度不足(差 {cur_left} 字节)"
                     break
-                finished += 1
+                done_idx.add(cur_idx)
+                finished = len(done_idx)
             elif kind == K_DONE:
                 if finished < len(manifest):
                     err = f"文件不完整(只收到 {finished}/{len(manifest)})"
@@ -1124,16 +1139,32 @@ class ClipInbox(_BoundThread):
             except OSError:
                 break
             self.stats["links"] += 1
+            # ★ 0.5.28: 连接交给独立线程处理 —— K_PULL 的大文件发送可长达数分钟,
+            #   以前在 accept 线程里同步跑, 期间别的剪贴板连接全部排队直到发送端
+            #   等 ACK 超时(300s)。
             try:
-                self._handle(conn)
+                threading.Thread(target=self._serve_conn, args=(conn,),
+                                 daemon=True, name="ClipInboxConn").start()
             except Exception as exc:  # noqa: BLE001
                 self.stats["rejected"] += 1
                 self.last_error = f"{type(exc).__name__}: {exc}"
-            finally:
                 try:
                     conn.close()
                 except OSError:
                     pass
+
+    def _serve_conn(self, conn: socket.socket) -> None:
+        """单条连接的完整处理(在独立线程里跑)。"""
+        try:
+            self._handle(conn)
+        except Exception as exc:  # noqa: BLE001
+            self.stats["rejected"] += 1
+            self.last_error = f"{type(exc).__name__}: {exc}"
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
 
     def _handle(self, conn: socket.socket) -> None:
         conn.settimeout(IO_TIMEOUT_S)
@@ -1188,6 +1219,20 @@ class ClipInbox(_BoundThread):
                         doc = cb.unpack_file_manifest(files_raw)
                         manifest = doc["files"]
                         fid = doc.get("id", "")
+                        # ★ 0.5.28: 清单上限在**收到清单时**就卡(放在 K_CLIP_END
+                        #   里: break 后统一走"发 ACK + _drain"的拒绝路径; 之前
+                        #   放在尾部直接 send ACK 就 return, 跳过了 _drain →
+                        #   对端未读数据触发 RST, ACK 被冲掉, 对端只看到"中断")
+                        _mtotal = sum(int(e.get("size", 0) or 0)
+                                      for e in manifest)
+                        if len(manifest) > MAX_FILES:
+                            self.stats["rejected"] += 1
+                            self.last_error = f"文件数过多({len(manifest)})"
+                            break
+                        if _mtotal > MAX_FILE_BYTES:
+                            self.stats["rejected"] += 1
+                            self.last_error = f"文件总量过大({_mtotal} 字节)"
+                            break
                     if items:
                         print(f"[clip] 收到 {cb.describe(items)} / "
                               f"{len(clip)} 字节", flush=True)
@@ -1242,9 +1287,12 @@ class ClipInbox(_BoundThread):
                         self.last_error = "文件总量超限"
                         break
                 elif kind == K_FILE_END:
-                    if cur_fh is not None:
-                        cur_fh.close()
-                        cur_fh = None
+                    if cur_fh is None:
+                        # ★ 0.5.28: 重复/凭空 FILE_END 不能放过(否则协议状态被绕)
+                        self.last_error = "意外的 FILE_END"
+                        break
+                    cur_fh.close()
+                    cur_fh = None
                     if cur_left > 0:
                         self.last_error = f"文件长度不足(差 {cur_left} 字节)"
                         break
@@ -1269,23 +1317,6 @@ class ClipInbox(_BoundThread):
                 elif manifest:
                     # ★ 0.5.16「粘贴才传」: 只来了清单 —— 把"将来会落地"的路径
                     #   挂上剪贴板(延迟渲染); 文件等用户粘贴时才去对端拉。
-                    # ★ 0.5.27: 清单也要卡上限(否则粘贴时才失败, 或路径数超过
-                    #   pack_paths 的 0xFFFF 上限造成 _PENDING 路径集合永远失配)
-                    _mtotal = sum(int(e.get("size", 0) or 0) for e in manifest)
-                    if len(manifest) > MAX_FILES:
-                        self.stats["rejected"] += 1
-                        self.last_error = f"文件数过多({len(manifest)})"
-                        ok = False
-                        send_frame(conn, K_ACK,
-                                   b"\x00" + self.last_error.encode("utf-8"))
-                        return
-                    if _mtotal > MAX_FILE_BYTES:
-                        self.stats["rejected"] += 1
-                        self.last_error = f"文件总量过大({_mtotal} 字节)"
-                        ok = False
-                        send_frame(conn, K_ACK,
-                                   b"\x00" + self.last_error.encode("utf-8"))
-                        return
                     paths = []
                     for e in manifest:
                         rel = sanitize_relpath(e.get("name", ""))

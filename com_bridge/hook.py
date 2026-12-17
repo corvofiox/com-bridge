@@ -481,12 +481,18 @@ class LowLevelHook:
         on = bool(on)
         was = self._relay
         self._relay = on
+        if on and not was:
+            # ★ 0.5.28: 新一轮 relay 开始 → 清掉上一轮可能残留的记录(回调与
+            #   本函数并发时的极小竞态会把一条 down 记在 clear 之后)
+            try:
+                self._relayed_down.clear()
+            except Exception:  # noqa: BLE001
+                pass
         if was and not on:
             # ★ 0.5.27: 放开 relay 时, 把仍处于"已转发按下"的键补发 KEY_UP ——
             #   否则用户按住键时切回主机, key-up 只落到本机, 副机那个键卡住
-            with self._key_lock:
-                pending = list(self._relayed_down.items())
-                self._relayed_down.clear()
+            pending = list(self._relayed_down.items())
+            self._relayed_down.clear()
             if self._on_key_event is not None:
                 for vk, scan in pending:
                     try:
@@ -671,11 +677,13 @@ class LowLevelHook:
                         if info.flags & LLKHF_EXTENDED:
                             flags |= KEY_EXTENDED
                         try:                       # 记/清"已按下"表(0.5.27)
-                            with self._key_lock:
-                                if flags & KEY_UP:
-                                    self._relayed_down.pop(vk, None)
-                                else:
-                                    self._relayed_down[vk] = info.scanCode & 0xFFFF
+                            # ★ 0.5.28: 回调里**绝不能加锁**(LL 钩子 300ms 超时
+                            #   会静默摘钩) —— dict 单次 set/pop 在 CPython 下
+                            #   是原子的, 不需要锁
+                            if flags & KEY_UP:
+                                self._relayed_down.pop(vk, None)
+                            else:
+                                self._relayed_down[vk] = info.scanCode & 0xFFFF
                         except Exception:  # noqa: BLE001
                             pass
                         self._enqueue_key(

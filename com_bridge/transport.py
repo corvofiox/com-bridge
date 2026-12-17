@@ -109,9 +109,26 @@ class BeaconAdvertiser(threading.Thread):
         self._sock: socket.socket | None = None
 
     def run(self) -> None:
-        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        # ★ 0.5.28: 先建局部 socket 设好选项再赋给 self._sock —— 以前直接写
+        #   self._sock 再 setsockopt: start() 后立刻 stop() 的窗口里 stop 把它
+        #   置 None → 线程 AttributeError; 或者 stop 时还是 None → socket 泄漏
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        except OSError:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            return
+        if self._stop_ev.is_set():
+            try:
+                sock.close()
+            except OSError:
+                pass
+            return
+        self._sock = sock
         # ★ 0.5.27: 用过滤过虚拟网卡的 local_ips()[0]; 取不到就留空让 listener
         #   用信标源地址兜底(以前 fallback 成 127.0.0.1 → agent 连回自己)
         ips = local_ips()
@@ -119,12 +136,20 @@ class BeaconAdvertiser(threading.Thread):
         beacon = Beacon(host=host, port=self.port, role="server", name=self.name,
                         caps=self.caps)
         payload = beacon.to_json().encode("utf-8")
-        sock = self._sock
-        while not self._stop_ev.wait(self.interval_s):
-            if self._sock is None or sock is None:
-                break                 # stop() 已关掉 socket (0.5.23: 别解引用 None)
+        try:
+            while not self._stop_ev.wait(self.interval_s):
+                if self._sock is None:
+                    break             # stop() 已关掉 socket (0.5.23: 别解引用 None)
+                try:
+                    sock.sendto(payload, ("255.255.255.255", DISCOVERY_PORT))
+                except OSError:
+                    pass
+        finally:
+            # 线程退出时兜底关闭(stop 与 run 竞态时可能漏掉)
             try:
-                sock.sendto(payload, ("255.255.255.255", DISCOVERY_PORT))
+                if self._sock is sock:
+                    self._sock = None
+                sock.close()
             except OSError:
                 pass
 

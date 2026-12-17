@@ -190,3 +190,38 @@ def test_is_writable_parallel_threads(tmp_path):
     for t in ts:
         t.join(5.0)
     assert len(res) == 8 and all(res)
+
+
+def test_gesture_lb_realtime_fallback(monkeypatch):
+    """0.5.28: 右键菜单里快速点左键 —— 20ms 轮询还没采到本次按下时,
+    当前左键正按着(lb=True)必须当作粘贴(旧的 _last_lclick 还是右键前的值)。"""
+    from com_bridge import clip_transfer as ct
+    monkeypatch.setattr(ct, "_keys_now",
+                        lambda: (False, True, False, False, False, False))
+    now = time.monotonic()
+    ct._last_vpaste = 0.0
+    ct._last_rclick = now - 1.0
+    ct._last_lclick = now - 5.0
+    assert ct._is_paste_gesture() is True
+    ct._last_rclick = ct._last_lclick = 0.0
+
+
+def test_swallow_requires_current_clipboard_batch(tmp_path, monkeypatch):
+    """0.5.28: 剪贴板不是那批(不匹配)时不再乱吞注入的 Ctrl+V。"""
+    from com_bridge import clip_transfer as ct
+    b = tmp_path / "bnc"
+    paths = [str(b / "y.bin")]
+    ct.register_lazy_batch(str(b), paths, "fy", "127.0.0.1",
+                           [{"name": "y.bin", "size": 1}])
+    monkeypatch.setattr(ct.cb, "pending_paths", lambda: None)
+    monkeypatch.setattr(ct, "pull_files", lambda *a, **k: (False, "x"))
+    ct._inj_down.clear()
+    try:
+        ct.note_injected_key(0x11, True)
+        assert ct.note_injected_key(0x56, True) is False
+        ct.note_injected_key(0x56, False)
+        ct.note_injected_key(0x11, False)
+    finally:
+        with ct._PENDING_LOCK:
+            ct._PENDING.clear()
+        ct._autopaste.update(batch=None, hwnd=0, until=0.0)

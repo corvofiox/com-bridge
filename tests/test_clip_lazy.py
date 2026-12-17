@@ -348,6 +348,8 @@ def test_injected_ctrl_v_swallowed_until_ready(monkeypatch, tmp_path):
                            [{"name": "sw.bin", "size": 4}])
     monkeypatch.setattr(ct, "pull_files",
                         lambda *a, **k: (False, "nope"))
+    # 0.5.28: _try_swallow_paste 只认当前剪贴板上挂着的批次(按路径对号)
+    monkeypatch.setattr(ct.cb, "pending_paths", lambda: list(paths))
     ct._inj_down.clear()
     assert ct.note_injected_key(0x11, True) is False, "Ctrl 本身不吞"
     assert ct.note_injected_key(0x56, True) is True, "数据没好 → 吞掉 Ctrl+V"

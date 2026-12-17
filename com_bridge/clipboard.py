@@ -744,6 +744,7 @@ def _reader_desc() -> str:
 
 
 def _render_wndproc(hwnd, msg, wparam, lparam):
+    global _render_pending
     try:
         if msg == WM_RENDERFORMAT:
             if int(wparam) == CF_HDROP and _render_pending:
@@ -791,8 +792,11 @@ def _render_wndproc(hwnd, msg, wparam, lparam):
         if msg == WM_DESTROYCLIPBOARD:
             # 被销毁的是**上一次**挂上去的内容 —— 此刻 _render_pending 还没被
             # 新的 apply 覆盖(EmptyClipboard 同步派发这条消息, 实测)。
-            _fire_render_hook("cleared",
-                              list(_render_pending) if _render_pending else [])
+            old = list(_render_pending) if _render_pending else []
+            # ★ 0.5.28: 清掉 _render_pending —— 不清的话 pending_paths() 永远返回
+            #   过期路径(剪贴板已被换成文本), _try_swallow_paste 会对到错批次
+            _render_pending = None
+            _fire_render_hook("cleared", old)
             return 0
     except Exception:  # noqa: BLE001
         pass

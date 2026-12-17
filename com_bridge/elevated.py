@@ -409,10 +409,12 @@ def _do_uninstall_admin() -> int:
 
 # ---------------------------------------------------------------- 父进程侧
 
-def _shell_runas(exe: str, params: str, nshow: int = 0) -> tuple[bool, int]:
+def _shell_runas(exe: str, params: str, nshow: int = 0,
+                 directory: str | None = None) -> tuple[bool, int]:
     """用 ShellExecuteExW(verb=runas) 以管理员身份拉起 exe。
 
     返回 (成功, 错误码)。错误码 1223/5 = 用户取消 UAC / 拒绝访问。
+    directory: 子进程工作目录(lpDirectory); None = 继承当前 cwd。
     """
     SEE_MASK_NOCLOSEPROCESS = 0x40
 
@@ -434,6 +436,8 @@ def _shell_runas(exe: str, params: str, nshow: int = 0) -> tuple[bool, int]:
     sei.lpVerb = "runas"
     sei.lpFile = exe
     sei.lpParameters = params
+    if directory:
+        sei.lpDirectory = directory
     sei.nShow = nshow        # 0=SW_HIDE(子进程只做注册), 1=SW_SHOWNORMAL
     # ★ 0.5.27: 必须用 use_last_error=True 的 WinDLL —— ctypes.windll 共享实例
     #   默认不记 last error, get_last_error() 拿不到真实错误码(取消 UAC 会报 0)
@@ -494,16 +498,20 @@ def request_elevated(mode: str) -> tuple[bool, str]:
     #   子进程拿的是全新环境, os.environ 里塞的变量**传不过去**
     #   (与 CreateProcess 不同, 它不继承调用方环境块的自定义项)。
     #   子进程把 tag 写进结果文件名, 父进程按名轮询。
+    cwd = None
     if getattr(sys, "frozen", False):
         exe = sys.executable
         params = f'--elevated-child {mode} --elevated-tag {tag}'
     else:
         # ★ 0.5.27: 源码运行时不能用 sys.argv[0](可能是 cli.py) —— 用
         #   python -m com_bridge.gui --elevated-child ...
+        # ★ 0.5.28: -m 的 sys.path[0] 是 cwd → 必须显式给 lpDirectory=包父目录,
+        #   否则从别的 cwd 启动时子进程 ModuleNotFoundError
         exe = sys.executable
         params = (f'-m com_bridge.gui --elevated-child {mode} '
                   f'--elevated-tag {tag}')
-    ok, err = _shell_runas(exe, params, nshow=0)
+        cwd = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    ok, err = _shell_runas(exe, params, nshow=0, directory=cwd)
     if not ok:
         if err in (1223, 5):   # ERROR_CANCELLED / ACCESS_DENIED
             return False, "已取消(未授予管理员权限)"

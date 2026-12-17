@@ -140,6 +140,9 @@ class ComBridgeGui:
         #   旧实现里 _on_stop 只认 self._role, 而它要等 start() 返回才被赋值
         #   —— 于是"等待中"的启动完全无法取消。
         self._pending_role: Server | Agent | None = None
+        # ★ 0.5.28: 代次号 —— 看门狗超时复位后旧 worker/stopper 线程还活着,
+        #   它们回来时若代次不符就不许再改 _pending_role/_role(否则把新角色清掉)
+        self._role_gen = 0
         self._role_thread: threading.Thread | None = None
         self._stop_thread: threading.Thread | None = None
         # 看门狗: 记录"启动中/停止中"开始的时刻。后台线程若因任何原因
@@ -694,13 +697,18 @@ class ComBridgeGui:
             self._build()
         except tk.TclError:
             pass
+        # ★ 0.5.28: 销毁后包装对象已置 None → 按名字重新打开(新实例会回灌
+        #   backlog); 以前 w.show() 因 w is None 永远不执行, 主题一切换窗口就没了
         for name, vis in was_visible.items():
-            w = getattr(self, name, None)
-            if vis and w is not None:
-                try:
-                    w.show()
-                except Exception:  # noqa: BLE001
-                    pass
+            if not vis:
+                continue
+            try:
+                if name == "_status_win":
+                    self._open_status_window()
+                elif name == "_log_win":
+                    self._open_log_window()
+            except Exception:  # noqa: BLE001
+                pass
 
     def _restore_visuals(self, state_text: str) -> None:
         """重建后把"界面表现"恢复成运行时真实状态。
@@ -907,6 +915,7 @@ class ComBridgeGui:
         # 切换 stdout 重定向, 让角色的 print 进日志区
         sys.stdout = self._tee
         self._set_state("启动中...")
+        gen = self._role_gen                 # ★ 0.5.28: 本次启动的代次
         self._mark_pending("start")
         self._start_btn.set_enabled(False)
 
@@ -939,6 +948,12 @@ class ComBridgeGui:
                     role = Agent(server_host=host, name="agent",
                                  mute_local=True, discover_timeout_s=3.0,
                                  side=side or "right", tone_hz=_tone)
+                if gen != self._role_gen:     # ★ 0.5.28: 超时复位后的旧线程
+                    try:
+                        role.stop()
+                    except BaseException:  # noqa: BLE001
+                        pass
+                    return
                 # ★ 先把角色暴露出去, 再 start(): 副机可能长时间"等待主电脑",
                 #   这期间用户必须能按停止取消(见 _on_stop / _check_watchdog)。
                 self._pending_role = role
@@ -957,8 +972,9 @@ class ComBridgeGui:
                             role.stop()
                         except BaseException:
                             pass
-                    self._pending_role = None
-                    self._ui_queue.put(("cancelled", None))
+                    if gen == self._role_gen:
+                        self._pending_role = None
+                        self._ui_queue.put(("cancelled", None))
                     return
                 # 这里必须用 BaseException 并保证通知一定会发出:
                 # 窗口化 exe 下任何未被捕获的异常都会让本线程静默死亡,
@@ -979,8 +995,15 @@ class ComBridgeGui:
                         role.stop()
                     except BaseException:
                         pass
-                self._pending_role = None
-                self._ui_queue.put(("error", detail))
+                if gen == self._role_gen:
+                    self._pending_role = None
+                    self._ui_queue.put(("error", detail))
+                return
+            if gen != self._role_gen:         # ★ 0.5.28: 过期 worker 别动 UI 状态
+                try:
+                    role.stop()
+                except BaseException:  # noqa: BLE001
+                    pass
                 return
             self._pending_role = None
             self._role = role
@@ -1228,6 +1251,8 @@ class ComBridgeGui:
         except Exception:  # noqa: BLE001
             pass
 
+        gen = self._role_gen                     # ★ 0.5.28
+
         def worker() -> None:
             try:
                 role.stop()
@@ -1241,6 +1266,8 @@ class ComBridgeGui:
                 # HostWaitCancelled), 这里不再重复投递状态, 否则界面会
                 # 先"已停止"再"已取消"地闪一下。
                 return
+            if gen != self._role_gen or self._role is not role:
+                return                            # 过期/已换了新角色: 别乱清
             self._role = None
             self._ui_queue.put(("stopped", None))
 
@@ -1711,7 +1738,9 @@ class ComBridgeGui:
                 tray = getattr(self, "_tray", None)
                 if tray is not None:
                     try:
-                        tray.set_status(False, "Com Bridge · 等待主电脑…")
+                        # ★ 0.5.28: 之前没传 state → 托盘落回 off(无点) 而不是黄点
+                        tray.set_status(False, "Com Bridge · 等待主电脑…",
+                                        state="waiting")
                     except Exception:  # noqa: BLE001
                         pass
             return
@@ -1730,13 +1759,21 @@ class ComBridgeGui:
                 f"若为启动失败, 请确认端口未被占用、声卡可用。")
         except Exception:  # noqa: BLE001
             pass
+        # ★ 0.5.28: 代次 +1 —— 旧 worker/stopper 线程回来时看到代次不符就不许
+        #   再写 _pending_role/_role(否则会把用户新点的启动清掉)
+        self._role_gen += 1
         if kind == "start":
+            old_role = self._pending_role
             # ★ 0.5.27: 超时复位必须把 _pending_role 也清掉 —— 否则 _on_start
             #   会以 _pending_role is not None 静默拦截, "启动"按钮点了没反应
             self._pending_role = None
             self._role_thread = None
             self._start_btn.set_enabled(True)
             self._stop_btn.set_enabled(False)
+            if old_role is not None:
+                # 尽力回收卡住的旧角色(后台线程里, 不卡界面)
+                threading.Thread(target=self._quiet_stop, args=(old_role,),
+                                 daemon=True, name="RoleTimeoutStop").start()
         else:
             # ★ 0.5.27: 同理清掉 _role(否则 _on_start 见 _role is not None 直接拦)
             self._role = None
@@ -1744,6 +1781,13 @@ class ComBridgeGui:
             self._stop_thread = None
             self._start_btn.set_enabled(True)
             self._stop_btn.set_enabled(False)
+
+    @staticmethod
+    def _quiet_stop(role) -> None:
+        try:
+            role.stop()
+        except Exception:  # noqa: BLE001
+            pass
 
     def collect_status(self) -> dict:
         """收集实时状态, 供状态窗口拉取(主界面不再显示这些)。
@@ -1967,15 +2011,22 @@ class ComBridgeGui:
                 self._log_win.append(line)
 
     def _role_connected(self) -> bool:
-        """角色是否真的连上了对端(Server: 有 peer_addr; Agent: 时钟已同步)。"""
+        """角色是否真的连上了对端。
+
+        ★ 0.5.28: Server 看 ControlServer.client_addr(断线会清 None; peer_addr
+          从不清空), Agent 看控制 socket 还在且时钟已同步(_sock 断线即 None)。
+        """
         role = self._role
         if role is None:
             return False
         if isinstance(role, Server):
+            ctrl = getattr(role, "_ctrl", None)
+            if ctrl is not None:
+                return bool(getattr(ctrl, "client_addr", None))
             return bool(role.peer_addr)
         c = getattr(role, "_control", None)
-        return bool(c is not None and getattr(c, "clock", None)
-                    and c.clock.synced)
+        return bool(c is not None and getattr(c, "_sock", None) is not None
+                    and getattr(c, "clock", None) and c.clock.synced)
 
     def _sync_tray(self, running: bool) -> None:
         """托盘图标跟随服务状态(用户要求: 直观分辨是否已启动)。

@@ -447,6 +447,14 @@ python -m com_bridge.loopback_test --seconds 12 --tone-hz 440
     * 未改项(记录取舍): sample() None 语义、CF_HTML 偏移、on_sync、渲染器启动异常日志。
     * 回归锁: tests/test_review_fixes_0_5_27.py + 既有断言更新。
 
+70. **0.5.28: 第二轮交叉复审(2026-12-18)**。
+    * 复审 0.5.27 的 diff + 重读改动文件 → 修 14 处: 高(KY_UP 补发被 is_outside 门槛丢、
+      主题切换窗口消失、lb 兜底写坏、看门狗代次、write 异常丢 _pending、提权 cwd)、
+      中(seq 后提交、清单超限走 ACK+drain、swallow 只认当前批次、prepare 超时竞态、
+      accept 独立线程、FILE_END/size 校验、_render_pending 清空、RawInput 引用计数、
+      真实连接态、心跳剪贴板同步、hook 回调去锁、beacon 竞态、tools _stop 残留)。
+    * 回归锁: tests/test_review_fixes_0_5_27.py 增 2 项; 全量 1058 passed。
+
 
 ### 开机自启(静默, 不需要管理员)
 

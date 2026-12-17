@@ -447,6 +447,12 @@ class Server:
 
         # 记住打洞学到的地址(仅在允许覆盖时)
         first_time = self._punched_host != host
+        try:
+            # ★ 0.5.28: 心跳切地址后剪贴板通道也要跟(以前只在 _ensure_input_tx 里跟)
+            if self._input_tx is not None and host:
+                self._ensure_clipboard(host)
+        except Exception:  # noqa: BLE001
+            pass
         self._punched_host = host
         self._punched_port = port
         if self._input_tx is None:
@@ -1993,12 +1999,28 @@ class Server:
 
         组装成 InputEvent 后走与 RawInput 完全相同的 _on_input_event,
         转发门槛(`is_outside`)与计数都在那里, 不在此重复判定。
+
+        ★ 0.5.28: 例外 —— 放开 relay 时钩子补发的 KEY_UP(按住键切回主机)到达
+          时 edge 已经 reset(is_outside=False), 会被门槛丢掉 → 副机按键卡住。
+          这种"补齐的松开"直接发给对端(不依赖 is_outside)。
         """
         try:
-            self._on_input_event(InputEvent(ev_type, flags, code, a, b,
-                                            ts_us))
+            ev = InputEvent(ev_type, flags, code, a, b, ts_us)
+            if (ev.type == EV_KEY and (ev.flags & KEY_UP)
+                    and not self._edge_is_outside()
+                    and self._input_tx is not None):
+                try:
+                    self._input_tx.send(ev)
+                except Exception:  # noqa: BLE001
+                    pass
+                return
+            self._on_input_event(ev)
         except Exception as exc:  # 钩子线程内绝不让异常外泄
             print(f"[server] 钩子键盘事件处理失败: {exc}", flush=True)
+
+    def _edge_is_outside(self) -> bool:
+        edge = getattr(self, "_edge", None)
+        return bool(edge is not None and getattr(edge, "is_outside", False))
 
     def _on_raw_input_event(self, ev: InputEvent) -> None:
         """RawInput 事件入口(现在**只有鼠标**走这里)。

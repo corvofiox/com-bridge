@@ -120,8 +120,12 @@ class TestJitterBufferController:
 
 class TestNowUs:
     def test_monotonic_and_microsecond_scale(self):
+        import time as _t
         a = now_us()
+        _t.sleep(0.02)
         b = now_us()
         assert b >= a
-        # 微秒量级: 1e12 以上意味着误用了纳秒或秒
-        assert a > 10**9
+        # 微秒量级: 20ms 睡眠应量到约 20000µs —— 不是 20(秒) 也不是
+        # 20_000_000(纳秒); 不能拿绝对值判(刚开机的机器 perf_counter 才几十秒)
+        d = b - a
+        assert 10_000 <= d <= 500_000, (a, b)

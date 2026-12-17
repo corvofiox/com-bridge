@@ -105,8 +105,8 @@ class ClipboardSync:
         if self._on_files is not None:
             paths = cb.sample_files()
             if paths:
-                self._last_seq = seq      # ★ 0.5.23: 真读到内容才提交 seq
-                self._send_files(paths)
+                # ★ 0.5.28: seq 等回调成功后再提交(见下); 失败留待下一轮重试
+                self._send_files(paths, seq)
                 return
 
         payload = cb.sample()
@@ -115,15 +115,17 @@ class ClipboardSync:
             #   下一轮重试。之前一开始就把 seq 记下了, 剪贴板忙那一刻的复制
             #   会被永久丢掉(序列号不再变, 永远不再采到)。
             return
-        self._last_seq = seq
         if sum(len(v) for v in payload.values()) > cb.MAX_PAYLOAD:
+            self._last_seq = seq          # 明确跳过(过大) → 提交 seq, 别反复读
             self.stats["skipped_big"] = self.stats.get("skipped_big", 0) + 1
             return
         blob = cb.marshall(payload)
         if not blob:
+            self._last_seq = seq
             return
         h = hashlib.sha1(blob).digest()
         if h == self._last_hash:
+            self._last_seq = seq
             self.stats["skipped_same"] = \
                 self.stats.get("skipped_same", 0) + 1
             return
@@ -134,11 +136,12 @@ class ClipboardSync:
             # ★ 0.5.23: 发送成功后才记哈希 —— 之前先记后发, 回调抛异常时
             #   这份内容再也不会重发(下次同内容被 skipped_same 丢掉)。
             self._last_hash = h
+            self._last_seq = seq          # ★ 0.5.28: seq 也成功后才提交, 失败可重试
             self.stats["sent"] = self.stats.get("sent", 0) + 1
         except Exception:  # noqa: BLE001
             self.stats["errors"] = self.stats.get("errors", 0) + 1
 
-    def _send_files(self, paths: list[str]) -> None:
+    def _send_files(self, paths: list[str], seq: int | None = None) -> None:
         from .clip_transfer import (MAX_FILES, MAX_FILE_BYTES,
                                     collect_sources)
         entries, total, warnings = collect_sources(paths)
@@ -176,6 +179,8 @@ class ClipboardSync:
             # ★ 0.5.27: 发过文件后清掉文本去重哈希 —— 否则"文本A → 文件 → 文本A"
             #   时第三份文本会因为 h == _last_hash 被当成重复丢掉
             self._last_hash = b""
+            if seq is not None:
+                self._last_seq = seq        # ★ 0.5.28: 成功后才提交 seq
             self.stats["files_sent"] = self.stats.get("files_sent", 0) + 1
             print(f"[clip] 复制了 {len(entries)} 个文件({total} 字节) -> 已发清单"
                   f"(粘贴时再传)", flush=True)

@@ -897,6 +897,10 @@ def get_cursor_pos() -> tuple[int, int]:
 
 # --- 原始输入捕获 -------------------------------------------------------
 
+_RAW_LIVE = 0
+_RAW_LIVE_LOCK = threading.Lock()
+
+
 class RawInputListener(threading.Thread):
     """后台线程, 消息循环接收 WM_INPUT, 把鼠标/键盘事件转成 InputEvent。"""
 
@@ -1128,6 +1132,10 @@ class RawInputListener(threading.Thread):
             stale.hwndTarget = None
             user32.RegisterRawInputDevices(byref(stale), 1,
                                            ctypes.sizeof(RAWINPUTDEVICE))
+        global _RAW_LIVE
+        with _RAW_LIVE_LOCK:
+            _RAW_LIVE += 1
+            self._raw_counted = True
         self._running = True
         self._ready.set()
 
@@ -1145,20 +1153,31 @@ class RawInputListener(threading.Thread):
             self._cleanup_raw()
 
     def _cleanup_raw(self) -> None:
-        try:
-            for usage in (0x02, 0x06):
-                u = RAWINPUTDEVICE()
-                u.usUsagePage = 0x01
-                u.usUsage = usage
-                u.dwFlags = RIDEV_REMOVE
-                u.hwndTarget = None
-                user32.RegisterRawInputDevices(byref(u), 1,
-                                               ctypes.sizeof(RAWINPUTDEVICE))
-        except Exception:  # noqa: BLE001
-            pass
+        # ★ 0.5.28: RIDEV_REMOVE 是**全局**注销(hwndTarget=None) —— 若同进程已有
+        #   新的监听器注册好了(切换角色时), 直接 REMOVE 会把新的也注销掉。
+        #   进程内引用计数: 只有最后一个监听器退出时才 REMOVE。
+        global _RAW_LIVE
+        with _RAW_LIVE_LOCK:
+            if getattr(self, "_raw_counted", False):
+                self._raw_counted = False
+                _RAW_LIVE = max(0, _RAW_LIVE - 1)
+            last = _RAW_LIVE == 0
+        if last:
+            try:
+                for usage in (0x02, 0x06):
+                    u = RAWINPUTDEVICE()
+                    u.usUsagePage = 0x01
+                    u.usUsage = usage
+                    u.dwFlags = RIDEV_REMOVE
+                    u.hwndTarget = None
+                    user32.RegisterRawInputDevices(byref(u), 1,
+                                                   ctypes.sizeof(RAWINPUTDEVICE))
+            except Exception:  # noqa: BLE001
+                pass
         try:
             hwnd = getattr(self, "_hwnd", None)
             if hwnd:
+                user32.DestroyWindow.argtypes = [wintypes.HWND]
                 user32.DestroyWindow(hwnd)
                 self._hwnd = None
         except Exception:  # noqa: BLE001

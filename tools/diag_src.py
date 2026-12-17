@@ -35,7 +35,7 @@ class SpyReceiver(AudioReceiver):
             s.bind(("0.0.0.0", self.port))
             s.settimeout(0.5)
             self._sock = s
-        while not self._stop.is_set():
+        while not self._stop_ev.is_set():
             try:
                 data, addr = s.recvfrom(65535)
             except Exception:

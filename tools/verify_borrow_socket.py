@@ -37,7 +37,7 @@ def main() -> int:
             if s is None:
                 return
             s.settimeout(0.5)
-            while not self._stop.is_set():
+            while not self._stop_ev.is_set():
                 try:
                     data, addr = s.recvfrom(2048)
                 except Exception:
