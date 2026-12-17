@@ -1334,9 +1334,11 @@ class InputInjector:
         #   会被监听器与钩子读取。
         i.union.ki.dwExtraInfo = InputInjector.TAG
         # ★ 0.5.25: 注入按键也上报(给 Ctrl+V / Shift+Insert 手势判定用)
+        # ★ 0.5.26: 数据未就绪时返回 True = 吞掉这次 Ctrl+V(拉完自动补发)
         try:
             from . import clip_transfer as _ct
-            _ct.note_injected_key(int(vk), bool(down))
+            if _ct.note_injected_key(int(vk), bool(down)):
+                return 0
         except Exception:  # noqa: BLE001
             pass
         return InputInjector._send(i)

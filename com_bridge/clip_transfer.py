@@ -280,7 +280,7 @@ def _prune_batches(root: str, keep: int = KEEP_BATCHES) -> None:
 # 打开着, 独占打开会失败(ERROR_SHARING_VIOLATION=32); 打得到 = 已不再被占用。
 # 大文件(拷贝要几十秒)能稳定抓到占用; 小文件拷贝太快抓不到 → 过了 grace 就删。
 
-CLEANUP_GRACE_S = 8.0       # 没观察到占用时, 渲染后等多久才删(小文件兜底)
+CLEANUP_GRACE_S = 15.0      # 没观察到占用时, 渲染后等多久才删(小文件兜底; 0.5.26: 放宽防跨盘复制/确认框时早删)
 CLEANUP_POLL_S = 0.5        # 探测间隔
 CLEANUP_TIMEOUT_S = 3600.0  # 一直占用(超大文件)最多等多久, 超时不删
 
@@ -458,6 +458,13 @@ _RCLICK_POLL_S = 0.02       # 轮询按键状态的间隔
 _VPASTE_WINDOW_S = 0.6
 _LCLICK_PASTE_WINDOW_S = 0.35
 _RCLICK_MENU_WINDOW_S = 6.0
+# ★ 0.5.26: wndproc(WM_RENDERFORMAT) 里最多只能等这么久。实测(0.5.25 日志):
+#   Explorer 的延迟渲染请求撑不住长等待 —— 19.7GB 拉了 378s, 回来调
+#   SetClipboardData 时返回 0(set_ok=False), 因为 Explorer/系统早已放弃这次
+#   取数据, 剪贴板也不在打开状态了。→ 只能先"短等", 等不到就放弃本次粘贴,
+#   拉完以后自己补发一次 Ctrl+V(见 _arm_autopaste/_maybe_auto_paste)。
+_RENDER_WAIT_MAX_S = 1.2
+_autopaste = {"hwnd": 0, "until": 0.0}
 _last_rclick = 0.0
 _last_lclick = 0.0
 _last_vpaste = 0.0
@@ -485,19 +492,86 @@ def note_injected_mouse(code: int, down: bool) -> None:
         _last_lclick = t
 
 
-def note_injected_key(vk: int, down: bool) -> None:
-    """本进程注入(转发)的按键 → 记录 Ctrl+V / Shift+Insert 时刻。"""
+def note_injected_key(vk: int, down: bool) -> bool:
+    """本进程注入(转发)的按键 → 记录 Ctrl+V / Shift+Insert 时刻。
+
+    返回 True = **吞掉这次注入**(0.5.26: 数据还没就绪, 先别让 Explorer 粘贴
+    失败, 等拉完自动补发一次 Ctrl+V)。
+    """
     global _last_vpaste
     vk = int(vk)
+    swallow = False
     with _INJ_LOCK:
         if down:
             _inj_down.add(vk)
             if vk == 0x56 and (0x11 in _inj_down or 0x5B in _inj_down):
                 _last_vpaste = time.monotonic()
+                swallow = _try_swallow_paste("Ctrl+V")
             elif vk == 0x2D and (0x10 in _inj_down or 0xA0 in _inj_down):
                 _last_vpaste = time.monotonic()
+                swallow = _try_swallow_paste("Shift+Insert")
         else:
             _inj_down.discard(vk)
+    return swallow
+
+
+def _try_swallow_paste(via: str) -> bool:
+    """有未拉好的 lazy 批次 → 吞下这次粘贴按键, 拉完后自动补发。"""
+    with _PENDING_LOCK:
+        pending = [bd for bd, st in _PENDING.items()
+                   if st.get("lazy") and not st.get("fetched")]
+    if not pending:
+        return False
+    batch_dir = pending[0]
+    _mark_paste()
+    _arm_autopaste()
+    _start_pull_async(batch_dir)
+    try:
+        print(f"[clip] 收到 {via}(数据未就绪) → 先吞下, 拉完自动补发", flush=True)
+    except Exception:  # noqa: BLE001
+        pass
+    return True
+
+
+def _arm_autopaste() -> None:
+    """记下"用户已经粘贴了, 但数据还没好": 拉完后自动补发一次 Ctrl+V。"""
+    try:
+        import ctypes
+        hwnd = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+    except Exception:  # noqa: BLE001
+        hwnd = 0
+    _autopaste["hwnd"] = hwnd
+    _autopaste["until"] = time.monotonic() + 3600.0
+
+
+def _maybe_auto_paste() -> None:
+    """拉取完成后: 之前有过粘贴手势 → 前台窗口没变就补发一次 Ctrl+V。"""
+    if _autopaste["until"] <= 0.0:
+        return
+    _autopaste["until"] = 0.0
+    try:
+        import ctypes
+        fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+    except Exception:  # noqa: BLE001
+        return
+    if _autopaste["hwnd"] and fg != _autopaste["hwnd"]:
+        try:
+            print("[clip] 自动粘贴跳过(前台窗口已变)", flush=True)
+        except Exception:  # noqa: BLE001
+            pass
+        return
+    try:
+        from .input import InputInjector
+        InputInjector.key(0x11, 0, True)      # Ctrl down
+        InputInjector.key(0x56, 0, True)      # V down
+        InputInjector.key(0x56, 0, False)
+        InputInjector.key(0x11, 0, False)
+        print("[clip] 已自动补发 Ctrl+V(数据已就绪)", flush=True)
+    except Exception as exc:  # noqa: BLE001
+        try:
+            print(f"[clip] !! 自动粘贴失败: {exc}", flush=True)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _start_rclick_watcher() -> None:
@@ -679,13 +753,26 @@ def _on_files_prepare(paths: list) -> bool:
         if not st.get("lazy") or st.get("fetched"):
             continue
         _start_pull_async(batch_dir)
-        # 真粘贴 → 等拉完(进度窗在显示), 直接交数据 —— 一次 Ctrl+V 就出文件
-        ok_wait = _wait_pull(batch_dir)
+        # 真粘贴 → 稍等一下(拉完就能立刻交数据; 小文件一次粘贴就落位)
+        ok_wait = _wait_pull(batch_dir, timeout=_RENDER_WAIT_MAX_S)
         if not ok_wait:
-            try:
-                print("[clip] 等待拉取失败/被取消 → 本次粘贴放弃", flush=True)
-            except Exception:  # noqa: BLE001
-                pass
+            with _PENDING_LOCK:
+                st2 = _PENDING.get(batch_dir) or {}
+            if st2.get("pulling") and not st2.get("cancel"):
+                # ★ 0.5.26: 还在拉 → 别让 Explorer 干等(它等不了这么久,
+                #   等久了回来 SetClipboardData 会失败) → 本次放弃, 拉完补发
+                #   一次 Ctrl+V 自动粘贴。
+                _arm_autopaste()
+                try:
+                    print("[clip] 拉取较慢 → 本次粘贴先放弃, 拉完自动补发 Ctrl+V",
+                          flush=True)
+                except Exception:  # noqa: BLE001
+                    pass
+            else:
+                try:
+                    print("[clip] 等待拉取失败/被取消 → 本次粘贴放弃", flush=True)
+                except Exception:  # noqa: BLE001
+                    pass
         return ok_wait
     return True
 
@@ -721,6 +808,8 @@ def _pull_worker(batch_dir: str) -> None:
             cur["pulling"] = False
             if ok and not cancelled:
                 cur["fetched"] = True
+    if ok and not cancelled:
+        _maybe_auto_paste()          # ★ 0.5.26: 有挂起的粘贴手势 → 补发 Ctrl+V
     if cancelled:
         # 旧批被新清单顶掉了 → 现在文件句柄已关, 可以删干净。
         # ★ 0.5.23: 不能无条件 force 删 —— 若这一批刚好又被开始时拉取

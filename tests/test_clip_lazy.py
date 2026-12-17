@@ -297,3 +297,60 @@ def test_pull_files_rejects_short_file_start(tmp_path):
     finally:
         t.join(2)
         _clear_pending()
+
+
+def test_slow_pull_arms_autopaste_and_replays(monkeypatch, tmp_path):
+    """0.5.26: 拉取慢时 wndproc 不能一直等(Explorer 等不住 → set_ok=False),
+    先放弃本次粘贴并挂起自动补发; 拉完自动补发一次 Ctrl+V。"""
+    from com_bridge import input as input_mod
+    b = tmp_path / "batch_slow"
+    paths = [str(b / "slow.bin")]
+    ct.register_lazy_batch(str(b), paths, "fslow", "127.0.0.1",
+                           [{"name": "slow.bin", "size": 4}])
+    monkeypatch.setattr(ct, "_is_paste_gesture", lambda: True)
+    monkeypatch.setattr(ct, "_RENDER_WAIT_MAX_S", 0.2)
+    monkeypatch.setattr(ct, "_arm_autopaste",
+                        lambda: ct._autopaste.update(
+                            hwnd=0, until=time.monotonic() + 60.0))
+    ct._autopaste.update(hwnd=0, until=0.0)
+
+    def slow_ok(host, port, fid, manifest, batch_dir, cancel=None):
+        time.sleep(0.6)
+        return True, ""
+
+    monkeypatch.setattr(ct, "pull_files", slow_ok)
+    calls = []
+    monkeypatch.setattr(
+        input_mod.InputInjector, "key",
+        staticmethod(lambda vk, scan, down, extended=False:
+                     calls.append((int(vk), bool(down))) or 1))
+    t0 = time.time()
+    r = ct._on_files_prepare(paths)
+    dt = time.time() - t0
+    assert r is False, "慢拉取时本次粘贴先放弃"
+    assert dt < 0.6, f"wndproc 被占住了 {dt:.2f}s"
+    assert ct._autopaste["until"] > 0, "应当挂起自动补发"
+    for _ in range(200):
+        if calls:
+            break
+        time.sleep(0.02)
+    assert calls == [(0x11, True), (0x56, True), (0x56, False), (0x11, False)]
+    ct._autopaste.update(hwnd=0, until=0.0)
+    _clear_pending()
+
+
+def test_injected_ctrl_v_swallowed_until_ready(monkeypatch, tmp_path):
+    """0.5.26: 转发(注入)的 Ctrl+V 在数据未就绪时先吞掉, 拉完自动补发。"""
+    b = tmp_path / "batch_sw"
+    paths = [str(b / "sw.bin")]
+    ct.register_lazy_batch(str(b), paths, "fsw", "127.0.0.1",
+                           [{"name": "sw.bin", "size": 4}])
+    monkeypatch.setattr(ct, "pull_files",
+                        lambda *a, **k: (False, "nope"))
+    ct._inj_down.clear()
+    assert ct.note_injected_key(0x11, True) is False, "Ctrl 本身不吞"
+    assert ct.note_injected_key(0x56, True) is True, "数据没好 → 吞掉 Ctrl+V"
+    ct.note_injected_key(0x56, False)
+    ct.note_injected_key(0x11, False)
+    ct._autopaste.update(hwnd=0, until=0.0)
+    _clear_pending()

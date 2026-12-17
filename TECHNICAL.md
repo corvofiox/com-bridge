@@ -423,6 +423,19 @@ python -m com_bridge.loopback_test --seconds 12 --tone-hz 440
       `_on_files_prepare` 非手势 → 不拉取不阻塞; 真手势才拉 + 等 + 交 HDROP。
     * 回归锁: tests/test_clip_lazy.py::test_is_paste_gesture_requires_real_gesture。
 
+68. **0.5.25/0.5.26: 大文件 / 放置细节(2026-12-17)**。
+    * 0.5.25: MAX_FILE_BYTES 16→64GB(19.7GB 被拒); InputInjector 上报注入手势;
+      render 日志(reader/set_ok/用时); rendered 仅 set_ok=True 时回调。
+    * 0.5.26 根因: 0.5.25 日志 `render 交 HDROP ... set_ok=False 用时=378.53s` ——
+      WM_RENDERFORMAT 里阻塞 378s 后 SetClipboardData 失败(Explorer/系统已放弃
+      该延迟渲染请求, 剪贴板不再打开)。
+    * 修: wndproc 最多等 1.2s; 等不到 → 放弃本次粘贴 + `_arm_autopaste`;
+      拉完 `_maybe_auto_paste` 向原前台窗口补发 Ctrl+V(fetched 同步交数据);
+      注入(转发)的 Ctrl+V 在未就绪时被吞掉(不响提示音);
+      CLEANUP_GRACE_S 8→15s(跨盘复制/同名确认框别早删源)。
+    * 回归锁: test_slow_pull_arms_autopaste_and_replays,
+      test_injected_ctrl_v_swallowed_until_ready。
+
 
 ### 开机自启(静默, 不需要管理员)
 
