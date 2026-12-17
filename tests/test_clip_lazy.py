@@ -157,6 +157,20 @@ def test_is_paste_gesture_requires_real_gesture(monkeypatch):
     ct._last_rclick = 0.0
     ct._last_lclick = now - 0.05
     assert ct._is_paste_gesture() is False, "没有右键、只有左键 → 不算"
+    # 注入(转发)的键鼠也要能认出粘贴手势 (0.5.25)
+    ct._last_vpaste = 0.0
+    ct._inj_down.clear()
+    ct.note_injected_key(0x11, True)
+    ct.note_injected_key(0x56, True)
+    assert ct._is_paste_gesture() is True, "注入的 Ctrl+V 也算粘贴"
+    ct.note_injected_key(0x56, False)
+    ct.note_injected_key(0x11, False)
+    ct._last_vpaste = 0.0
+    ct._last_rclick = ct._last_lclick = 0.0
+    ct.note_injected_mouse(2, True)     # 注入右键
+    ct.note_injected_mouse(1, True)     # 注入左键(菜单"粘贴")
+    assert ct._is_paste_gesture() is True, "注入的右键+左键也算粘贴"
+    ct._last_rclick = ct._last_lclick = 0.0
 
 
 def test_window_shows_only_on_real_paste(tmp_path, monkeypatch):

@@ -71,7 +71,7 @@ K_PULL = 9
 # 上限: 图片(裸 DIB)可以很大; 文件总量远大于剪贴板内容。两者都要有明确口径,
 # 否则对端一个畸形头就能把磁盘/内存打爆。
 MAX_CLIP_BYTES = 96 * 1024 * 1024        # 剪贴板内容(含清单)上限
-MAX_FILE_BYTES = 16 * 1024 * 1024 * 1024  # 一次复制所有文件之和上限
+MAX_FILE_BYTES = 64 * 1024 * 1024 * 1024  # 一次复制所有文件之和上限(用户实测 19.7GB 要能传)
 MAX_FILES = 4000                         # 文件个数上限
 CONNECT_TIMEOUT_S = 5.0
 IO_TIMEOUT_S = 60.0
@@ -371,6 +371,10 @@ def _cleanup_after_copy(batch_dir: str, paths: list) -> None:
 
 def _on_files_rendered(paths: list) -> None:
     """有人粘贴了(延迟渲染被取走) → 等拷完就删这批暂存。"""
+    try:
+        print(f"[clip] 粘贴已取数据(rendered) {len(paths or [])} 条", flush=True)
+    except Exception:  # noqa: BLE001
+        pass
     for batch_dir, st in _find_by_paths(paths):
         with _PENDING_LOCK:
             cur = _PENDING.get(batch_dir)
@@ -453,11 +457,47 @@ _RCLICK_POLL_S = 0.02       # 轮询按键状态的间隔
 #     * 最近 0.35s 内点了左键, 且该左键前 3s 内有右键(右键菜单里点"粘贴")。
 _VPASTE_WINDOW_S = 0.6
 _LCLICK_PASTE_WINDOW_S = 0.35
-_RCLICK_MENU_WINDOW_S = 3.0
+_RCLICK_MENU_WINDOW_S = 6.0
 _last_rclick = 0.0
 _last_lclick = 0.0
 _last_vpaste = 0.0
 _rclick_started = False
+# 本进程注入(转发的键鼠)当前按住的键 vk 集合 —— 见 note_injected_key
+_inj_down: set = set()
+_INJ_LOCK = threading.Lock()
+
+
+def note_injected_mouse(code: int, down: bool) -> None:
+    """本进程注入(转发)的鼠标按键 → 给粘贴手势判定用 (0.5.25)。
+
+    ★ 实测(交互会话探针): SendInput/keybd_event 注入的输入**不进**
+      GetAsyncKeyState 的异步状态表(全 False) —— 光标在副机、键鼠从主机
+      转发过来注入时, 轮询完全看不到右键/左键, 右键→粘贴 会被判成"没手势"
+      (用户实测: 只有报错提示音, 没有传输)。所以注入路径必须自己报进来。
+    """
+    global _last_rclick, _last_lclick
+    if not down:
+        return
+    t = time.monotonic()
+    if int(code) == 2:          # 右键
+        _last_rclick = t
+    elif int(code) == 1:        # 左键
+        _last_lclick = t
+
+
+def note_injected_key(vk: int, down: bool) -> None:
+    """本进程注入(转发)的按键 → 记录 Ctrl+V / Shift+Insert 时刻。"""
+    global _last_vpaste
+    vk = int(vk)
+    with _INJ_LOCK:
+        if down:
+            _inj_down.add(vk)
+            if vk == 0x56 and (0x11 in _inj_down or 0x5B in _inj_down):
+                _last_vpaste = time.monotonic()
+            elif vk == 0x2D and (0x10 in _inj_down or 0xA0 in _inj_down):
+                _last_vpaste = time.monotonic()
+        else:
+            _inj_down.discard(vk)
 
 
 def _start_rclick_watcher() -> None:
@@ -640,7 +680,13 @@ def _on_files_prepare(paths: list) -> bool:
             continue
         _start_pull_async(batch_dir)
         # 真粘贴 → 等拉完(进度窗在显示), 直接交数据 —— 一次 Ctrl+V 就出文件
-        return True if _wait_pull(batch_dir) else False
+        ok_wait = _wait_pull(batch_dir)
+        if not ok_wait:
+            try:
+                print("[clip] 等待拉取失败/被取消 → 本次粘贴放弃", flush=True)
+            except Exception:  # noqa: BLE001
+                pass
+        return ok_wait
     return True
 
 

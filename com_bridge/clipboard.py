@@ -683,12 +683,48 @@ def _fire_render_hook(name, *args) -> None:
     threading.Thread(target=_run, daemon=True, name="ClipRenderHook").start()
 
 
+def _reader_desc() -> str:
+    """谁在开剪贴板(WM_RENDERFORMAT 的请求方) —— 排障日志用; 失败返回空串。"""
+    try:
+        user32.GetOpenClipboardWindow.restype = wintypes.HWND
+        user32.GetWindowThreadProcessId.argtypes = [
+            wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        hwnd = user32.GetOpenClipboardWindow()
+        if not hwnd:
+            return ""
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return ""
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL,
+                                         wintypes.DWORD]
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD)]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        h = kernel32.OpenProcess(0x1000, False, pid.value)
+        name = "?"
+        if h:
+            buf = ctypes.create_unicode_buffer(512)
+            n = wintypes.DWORD(512)
+            if kernel32.QueryFullProcessImageNameW(h, 0, buf,
+                                                   ctypes.byref(n)):
+                name = buf.value.rsplit("\\", 1)[-1]
+            kernel32.CloseHandle(h)
+        return f"{name}(pid={pid.value})"
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def _render_wndproc(hwnd, msg, wparam, lparam):
     try:
         if msg == WM_RENDERFORMAT:
             if int(wparam) == CF_HDROP and _render_pending:
                 # ★ 0.5.16「粘贴才传」: 文件还没落地(只有清单)时, 这里先把内容
                 #   从对端拉过来 —— 会阻塞, Explorer 的粘贴会等到拉完。
+                t0 = time.monotonic()
+                reader = _reader_desc()
                 prep = _render_hooks.get("prepare")
                 if prep is not None:
                     try:
@@ -696,9 +732,25 @@ def _render_wndproc(hwnd, msg, wparam, lparam):
                     except Exception:  # noqa: BLE001
                         ready = False
                     if ready is False:
+                        try:
+                            print(f"[clip] render 拒给(未就绪): reader={reader}"
+                                  f" 用时={time.monotonic() - t0:.2f}s",
+                                  flush=True)
+                        except Exception:  # noqa: BLE001
+                            pass
                         return 0        # 没准备好 → 不给 HDROP(粘贴失败)
-                _set_hdrop_locked(_render_pending)
-                _fire_render_hook("rendered", list(_render_pending))
+                ok_set = bool(_set_hdrop_locked(_render_pending))
+                try:
+                    # ★ 0.5.25: 交数据成败要落日志(排障) —— 只有真交出去了才算
+                    #   "有人粘贴了"(rendered): 之前不论成败都回调 rendered,
+                    #   于是数据没交出去也启动了"拷完就删"的清理线程。
+                    print(f"[clip] render 交 HDROP: reader={reader} "
+                          f"set_ok={ok_set} 用时={time.monotonic() - t0:.2f}s",
+                          flush=True)
+                except Exception:  # noqa: BLE001
+                    pass
+                if ok_set:
+                    _fire_render_hook("rendered", list(_render_pending))
             return 0
         if msg == WM_RENDERALLFORMATS:
             if _render_pending:

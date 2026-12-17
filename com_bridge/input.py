@@ -1301,6 +1301,13 @@ class InputInjector:
         #   历史: 只有 move_relative/move_absolute 打了标记, button/wheel/key
         #   三条漏了 —— 表现就是"键盘和点击的注入时好时坏"。
         i.union.mi.dwExtraInfo = InputInjector.TAG
+        # ★ 0.5.25: 注入的输入进不了 GetAsyncKeyState(实测), 粘贴手势判定
+        #   要靠这里自己上报(右键开菜单 / 左键点"粘贴")。
+        try:
+            from . import clip_transfer as _ct
+            _ct.note_injected_mouse(int(code), bool(down))
+        except Exception:  # noqa: BLE001
+            pass
         return InputInjector._send(i)
 
     @staticmethod
@@ -1326,4 +1333,10 @@ class InputInjector:
         # ★ 键盘同样必须打标记(理由同上); RAWKEYBOARD.ExtraInformation
         #   会被监听器与钩子读取。
         i.union.ki.dwExtraInfo = InputInjector.TAG
+        # ★ 0.5.25: 注入按键也上报(给 Ctrl+V / Shift+Insert 手势判定用)
+        try:
+            from . import clip_transfer as _ct
+            _ct.note_injected_key(int(vk), bool(down))
+        except Exception:  # noqa: BLE001
+            pass
         return InputInjector._send(i)
