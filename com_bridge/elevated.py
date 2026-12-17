@@ -53,11 +53,18 @@ def is_elevated() -> bool:
         if not advapi.OpenProcessToken(kernel.GetCurrentProcess(), 0x0008,
                                        ctypes.byref(tok)):
             return False
-        v = wintypes.DWORD()
-        rl = wintypes.DWORD()
-        advapi.GetTokenInformation.restype = wintypes.BOOL
-        return bool(advapi.GetTokenInformation(tok, 20, ctypes.byref(v), 4,
-                                               ctypes.byref(rl)) and v.value)
+        try:                                 # ★ 0.5.27: 句柄要关, 以前每次都漏
+            v = wintypes.DWORD()
+            rl = wintypes.DWORD()
+            advapi.GetTokenInformation.restype = wintypes.BOOL
+            return bool(advapi.GetTokenInformation(tok, 20, ctypes.byref(v),
+                                                   4, ctypes.byref(rl))
+                        and v.value)
+        finally:
+            try:
+                kernel.CloseHandle(tok)
+            except Exception:  # noqa: BLE001
+                pass
     except Exception:  # noqa: BLE001
         return False
 
@@ -104,7 +111,10 @@ def _query_task_real(timeout: float = 0.35) -> bool:
     try:
         r = subprocess.run(
             ["schtasks", "/Query", "/TN", TASK_NAME],
-            capture_output=True, timeout=max(0.3, timeout))
+            capture_output=True, timeout=max(0.3, timeout),
+            # ★ 0.5.27: 打包的 --noconsole GUI 起子进程不带 CREATE_NO_WINDOW
+            #   会闪一个控制台黑框
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         return r.returncode == 0
     except Exception:  # noqa: BLE001
         return False
@@ -164,7 +174,8 @@ def _powershell(script: str) -> int:
         r = subprocess.run(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
              "-Command", wrapped],
-            capture_output=True, timeout=30)
+            capture_output=True, timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except subprocess.TimeoutExpired:
         LAST_ERROR = "PowerShell 超时(30s)"
         return 124
@@ -424,9 +435,19 @@ def _shell_runas(exe: str, params: str, nshow: int = 0) -> tuple[bool, int]:
     sei.lpFile = exe
     sei.lpParameters = params
     sei.nShow = nshow        # 0=SW_HIDE(子进程只做注册), 1=SW_SHOWNORMAL
-    shell32 = ctypes.windll.shell32
+    # ★ 0.5.27: 必须用 use_last_error=True 的 WinDLL —— ctypes.windll 共享实例
+    #   默认不记 last error, get_last_error() 拿不到真实错误码(取消 UAC 会报 0)
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
     if not shell32.ShellExecuteExW(ctypes.byref(sei)):
         return False, int(ctypes.get_last_error())
+    # ★ 0.5.27: SEE_MASK_NOCLOSEPROCESS 给的进程句柄要还, 否则每次提权漏一个
+    if sei.hProcess:
+        try:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            k32.CloseHandle(sei.hProcess)
+        except Exception:  # noqa: BLE001
+            pass
     return True, 0
 
 
@@ -473,9 +494,15 @@ def request_elevated(mode: str) -> tuple[bool, str]:
     #   子进程拿的是全新环境, os.environ 里塞的变量**传不过去**
     #   (与 CreateProcess 不同, 它不继承调用方环境块的自定义项)。
     #   子进程把 tag 写进结果文件名, 父进程按名轮询。
-    exe = sys.executable if getattr(sys, "frozen", False) \
-        else os.path.abspath(sys.argv[0] if sys.argv[0] else sys.executable)
-    params = f'--elevated-child {mode} --elevated-tag {tag}'
+    if getattr(sys, "frozen", False):
+        exe = sys.executable
+        params = f'--elevated-child {mode} --elevated-tag {tag}'
+    else:
+        # ★ 0.5.27: 源码运行时不能用 sys.argv[0](可能是 cli.py) —— 用
+        #   python -m com_bridge.gui --elevated-child ...
+        exe = sys.executable
+        params = (f'-m com_bridge.gui --elevated-child {mode} '
+                  f'--elevated-tag {tag}')
     ok, err = _shell_runas(exe, params, nshow=0)
     if not ok:
         if err in (1223, 5):   # ERROR_CANCELLED / ACCESS_DENIED

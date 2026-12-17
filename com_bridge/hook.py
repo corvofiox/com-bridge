@@ -292,6 +292,9 @@ class LowLevelHook:
         #   真正的工作全在那个线程上做。
         self._key_queue = deque()
         self._key_lock = threading.Lock()   # 保留给测试/外部批量注入用
+        # ★ 0.5.27: relay 期间已转发为 KEY_DOWN 的键(vk -> scan); 交回主机时
+        #   给它们各补一条 KEY_UP —— 否则按键被按住时切回, 副机那边永远"按着"
+        self._relayed_down: dict = {}
         # 唤醒转发线程的事件(钩子线程 set, 转发线程 wait)
         self._key_wake = threading.Event()
         self._worker: threading.Thread | None = None
@@ -426,6 +429,12 @@ class LowLevelHook:
         """
         try:
             self._unhook_handles()
+            # ★ 0.5.27: 摘钩窗口期丢掉的 key-up 会让 Ctrl/Alt 永远"按着" →
+            #   复位修饰键状态(之后按 Ctrl+Alt+Esc 才靠得住)
+            try:
+                self._panic_combo.reset()
+            except Exception:  # noqa: BLE001
+                pass
             hk_m = user32.SetWindowsHookExW(
                 WH_MOUSE_LL, self._mouse_ref, None, 0)
             hk_k = user32.SetWindowsHookExW(
@@ -469,7 +478,21 @@ class LowLevelHook:
         ★ 与 Deskflow 的 setMode(kHOOK_RELAY_EVENTS) 同型: 纯布尔开关,
           **不**在切换时重装钩子。
         """
-        self._relay = bool(on)
+        on = bool(on)
+        was = self._relay
+        self._relay = on
+        if was and not on:
+            # ★ 0.5.27: 放开 relay 时, 把仍处于"已转发按下"的键补发 KEY_UP ——
+            #   否则用户按住键时切回主机, key-up 只落到本机, 副机那个键卡住
+            with self._key_lock:
+                pending = list(self._relayed_down.items())
+                self._relayed_down.clear()
+            if self._on_key_event is not None:
+                for vk, scan in pending:
+                    try:
+                        self._enqueue_key(EV_KEY, KEY_UP, vk, scan, 0, now_us())
+                    except Exception:  # noqa: BLE001
+                        break
 
     def start(self) -> bool:
         # ★ 先起**独立转发线程**, 再起钩子线程: 保证第一个键盘事件入队时
@@ -493,7 +516,7 @@ class LowLevelHook:
         ★ 必须先关 relay 再卸载: 若卸载失败(极少见), 至少不会继续吞事件,
           用户不会被"键鼠全无响应"困住。
         """
-        self._relay = False
+        self.set_relay(False)
         self._stop.set()
         self._key_wake.set()        # 唤醒转发线程让它看到 _stop 并退出
         if self._thread_id:
@@ -647,6 +670,14 @@ class LowLevelHook:
                             else KEY_DOWN
                         if info.flags & LLKHF_EXTENDED:
                             flags |= KEY_EXTENDED
+                        try:                       # 记/清"已按下"表(0.5.27)
+                            with self._key_lock:
+                                if flags & KEY_UP:
+                                    self._relayed_down.pop(vk, None)
+                                else:
+                                    self._relayed_down[vk] = info.scanCode & 0xFFFF
+                        except Exception:  # noqa: BLE001
+                            pass
                         self._enqueue_key(
                             EV_KEY, flags, vk, info.scanCode & 0xFFFF, 0,
                             now_us())
@@ -735,3 +766,7 @@ class LowLevelHook:
         self._relay = False
         self._unhook_handles()
         self.installed = False
+        try:
+            self._panic_combo.reset()
+        except Exception:  # noqa: BLE001
+            pass

@@ -74,15 +74,22 @@ def _from_system() -> float | None:
                 return dpi / 96.0
         except (AttributeError, OSError):
             pass
-        hdc = user32.GetDC(0)
+        # ★ 0.5.27: HDC 必须声明 64 位签名(默认 c_int 会把句柄截断)
+        from ctypes import wintypes
+        user32.GetDC.restype = wintypes.HDC
+        user32.GetDC.argtypes = [wintypes.HWND]
+        user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+        gdi32 = ctypes.windll.gdi32
+        gdi32.GetDeviceCaps.argtypes = [wintypes.HDC, ctypes.c_int]
+        gdi32.GetDeviceCaps.restype = ctypes.c_int
+        hdc = user32.GetDC(None)
         try:
-            gdi32 = ctypes.windll.gdi32
             LOGPIXELSX = 88
             dpi = int(gdi32.GetDeviceCaps(hdc, LOGPIXELSX))
             if dpi > 0:
                 return dpi / 96.0
         finally:
-            user32.ReleaseDC(0, hdc)
+            user32.ReleaseDC(None, hdc)
     except Exception:  # noqa: BLE001
         return None
     return None

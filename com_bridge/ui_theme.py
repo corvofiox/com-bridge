@@ -479,9 +479,11 @@ class MediaButton(tk.Label):
       作为主入口。
     """
 
-    # 图形颜色按状态取(用户指定的四种)
-    _PLAY_COLOR = {"idle": "#0D1117", "wait": "#F59E0B", "run": "#22C55E"}
-    _STOP_COLOR = {"idle": "#E5484D", "wait": "#0D1117", "run": "#0D1117"}
+    # 图形颜色按状态取(用户指定的四种); None = 跟随当前主题的文字色
+    # ★ 0.5.27: 以前 idle/wait/run 的"黑"写死 #0D1117 —— 深色主题卡片 #151A22
+    #   上几乎看不见
+    _PLAY_COLOR = {"idle": None, "wait": "#F59E0B", "run": "#22C55E"}
+    _STOP_COLOR = {"idle": "#E5484D", "wait": None, "run": None}
 
     def __init__(self, parent: tk.Misc, kind: str, command=None, *,
                  size: int = 30, bg: str | None = None):
@@ -506,7 +508,10 @@ class MediaButton(tk.Label):
           是否可点靠鼠标指针形状区分(hand2 / arrow)。
         """
         table = self._PLAY_COLOR if self._kind == "play" else self._STOP_COLOR
-        return table.get(self._state, "#0D1117")
+        c = table.get(self._state)
+        if c is None:
+            c = TEXT_STRONG if is_dark() else "#0D1117"
+        return c
 
     def _render(self) -> None:
         self._photo = R.media_button(self._size, self._kind, self,

@@ -436,6 +436,17 @@ python -m com_bridge.loopback_test --seconds 12 --tone-hz 440
     * 回归锁: test_slow_pull_arms_autopaste_and_replays,
       test_injected_ctrl_v_swallowed_until_ready。
 
+69. **0.5.27: 全量并行审查(6 子系统) + 修复 ~60 处(2026-12-18)**。
+    * 子代理并行读完全部 21K 行(剪贴板/音频传输/键鼠钩子/server-agent/GUI/基础设施),
+      我逐条核对后修复: 高: ClockRateEstimator 自锁死、COMError 漏捕、文本口径不一致
+      清空剪贴板、清理竞态、autopaste 全局态、tray HBITMAP 泄漏、HWND_MESSAGE 收不到
+      TaskbarCreated、看门狗复位不全、_force_release 冷静期顺序、agent 重连旧 ClockSync。
+    * 中: 传输缓冲/常量/边界、多屏比例互逆、RAWMOUSE 绝对包、ShowCursor 计数、
+      relay key-up 补发、PanicCombo 复位、接收端 K_FILE_DATA 边界、清单上限、
+      sanitize_name/collect_sources 边界、文本去重哈希、句柄泄漏、心跳日志节流等。
+    * 未改项(记录取舍): sample() None 语义、CF_HTML 偏移、on_sync、渲染器启动异常日志。
+    * 回归锁: tests/test_review_fixes_0_5_27.py + 既有断言更新。
+
 
 ### 开机自启(静默, 不需要管理员)
 

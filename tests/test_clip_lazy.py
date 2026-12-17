@@ -310,9 +310,10 @@ def test_slow_pull_arms_autopaste_and_replays(monkeypatch, tmp_path):
     monkeypatch.setattr(ct, "_is_paste_gesture", lambda: True)
     monkeypatch.setattr(ct, "_RENDER_WAIT_MAX_S", 0.2)
     monkeypatch.setattr(ct, "_arm_autopaste",
-                        lambda: ct._autopaste.update(
-                            hwnd=0, until=time.monotonic() + 60.0))
-    ct._autopaste.update(hwnd=0, until=0.0)
+                        lambda batch_dir=None: ct._autopaste.update(
+                            batch=None, hwnd=0,
+                            until=time.monotonic() + 60.0))
+    ct._autopaste.update(batch=None, hwnd=0, until=0.0)
 
     def slow_ok(host, port, fid, manifest, batch_dir, cancel=None):
         time.sleep(0.6)
@@ -335,7 +336,7 @@ def test_slow_pull_arms_autopaste_and_replays(monkeypatch, tmp_path):
             break
         time.sleep(0.02)
     assert calls == [(0x11, True), (0x56, True), (0x56, False), (0x11, False)]
-    ct._autopaste.update(hwnd=0, until=0.0)
+    ct._autopaste.update(batch=None, hwnd=0, until=0.0)
     _clear_pending()
 
 
@@ -352,5 +353,5 @@ def test_injected_ctrl_v_swallowed_until_ready(monkeypatch, tmp_path):
     assert ct.note_injected_key(0x56, True) is True, "数据没好 → 吞掉 Ctrl+V"
     ct.note_injected_key(0x56, False)
     ct.note_injected_key(0x11, False)
-    ct._autopaste.update(hwnd=0, until=0.0)
+    ct._autopaste.update(batch=None, hwnd=0, until=0.0)
     _clear_pending()

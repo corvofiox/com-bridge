@@ -105,19 +105,22 @@ class BeaconAdvertiser(threading.Thread):
         self.caps = caps or {}
         self.port = port
         self.interval_s = interval_s
-        self._stop = threading.Event()
+        self._stop_ev = threading.Event()
         self._sock: socket.socket | None = None
 
     def run(self) -> None:
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        host = _outbound_ip() or "127.0.0.1"
+        # ★ 0.5.27: 用过滤过虚拟网卡的 local_ips()[0]; 取不到就留空让 listener
+        #   用信标源地址兜底(以前 fallback 成 127.0.0.1 → agent 连回自己)
+        ips = local_ips()
+        host = ips[0] if ips else (_outbound_ip() or "")
         beacon = Beacon(host=host, port=self.port, role="server", name=self.name,
                         caps=self.caps)
         payload = beacon.to_json().encode("utf-8")
         sock = self._sock
-        while not self._stop.wait(self.interval_s):
+        while not self._stop_ev.wait(self.interval_s):
             if self._sock is None or sock is None:
                 break                 # stop() 已关掉 socket (0.5.23: 别解引用 None)
             try:
@@ -126,7 +129,7 @@ class BeaconAdvertiser(threading.Thread):
                 pass
 
     def stop(self) -> None:
-        self._stop.set()
+        self._stop_ev.set()
         if self._sock is not None:
             try:
                 self._sock.close()
@@ -145,12 +148,22 @@ class BeaconListener:
 
     def listen_once(self) -> Beacon | None:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        _bind_exclusive(s, self.port)
+        try:
+            # ★ 0.5.27: bind 失败(端口被 Deskflow/另一实例占用)不能把 OSError
+            #   抛给调用方(发现阶段直接崩); 关掉 socket 返回 None 下次再试
+            _bind_exclusive(s, self.port)
+        except OSError:
+            try:
+                s.close()
+            except OSError:
+                pass
+            return None
         s.settimeout(self.timeout_s)
         try:
             data, addr = s.recvfrom(2048)
             beacon = Beacon.from_json(data.decode("utf-8", errors="replace"))
-            if beacon is not None and not beacon.host:
+            if beacon is not None and (not beacon.host
+                                       or beacon.host.startswith("127.")):
                 beacon = Beacon(host=addr[0], port=beacon.port, role=beacon.role,
                                 name=beacon.name, caps=beacon.caps)
             return beacon
@@ -286,7 +299,7 @@ class _BoundThread(threading.Thread):
         self.port = port
         self._kind = kind            # socket.SOCK_DGRAM / SOCK_STREAM
         self._sock: socket.socket | None = None
-        self._stop = threading.Event()
+        self._stop_ev = threading.Event()
 
     def bind_now(self) -> None:
         """在调用方线程内完成绑定, 失败直接抛 OSError。"""
@@ -302,7 +315,7 @@ class _BoundThread(threading.Thread):
         self._sock = s
 
     def stop(self) -> None:
-        self._stop.set()
+        self._stop_ev.set()
         if self._sock is not None:
             try:
                 self._sock.close()
@@ -330,7 +343,7 @@ class AudioReceiver(_BoundThread):
             _bind_exclusive(s, self.port)
             self._sock = s
         s.settimeout(0.5)
-        while not self._stop.is_set():
+        while not self._stop_ev.is_set():
             try:
                 data, _addr = s.recvfrom(65535)
             except (socket.timeout, TimeoutError):
@@ -349,8 +362,17 @@ class AudioReceiver(_BoundThread):
             if self._on_frame is not None:
                 try:
                     self._on_frame(hdr, pcm)
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    # ★ 0.5.27: 以前完全静默 —— 回调一直抛异常时连接正常但永远
+                    #   没声音, 日志无痕。计数并打前几次。
+                    n = getattr(self, "_cb_errors", 0) + 1
+                    self._cb_errors = n
+                    if n <= 3:
+                        try:
+                            print(f"[transport] !! 音频帧回调异常#{n}: "
+                                  f"{type(exc).__name__}: {exc}", flush=True)
+                        except Exception:  # noqa: BLE001
+                            pass
 
     # 判定"发送端重启"的阈值: 序号向后跳这么多以上就认为是新流, 而不是丢包
     RESYNC_THRESHOLD = 512
@@ -388,7 +410,7 @@ class AudioReceiver(_BoundThread):
         self.last_seq = seq
 
     def stop(self) -> None:
-        self._stop.set()
+        self._stop_ev.set()
         if self._sock is not None:
             try:
                 self._sock.close()
@@ -522,16 +544,16 @@ class HeartbeatSender(threading.Thread):
         super().__init__(daemon=True, name="HeartbeatSender")
         self._sender = sender
         self._interval = interval_s
-        self._stop = threading.Event()
+        self._stop_ev = threading.Event()
 
     def run(self) -> None:
         # 先立刻发一个: 让对端尽快学到我们的地址(否则要等一个周期)
         self._sender.send_heartbeat()
-        while not self._stop.wait(self._interval):
+        while not self._stop_ev.wait(self._interval):
             self._sender.send_heartbeat()
 
     def stop(self) -> None:
-        self._stop.set()
+        self._stop_ev.set()
 
 
 def coalesce_moves(events: list) -> list:
@@ -618,7 +640,7 @@ class InputReceiver(_BoundThread):
             _bind_exclusive(s, self.port)
             self._sock = s
         s.settimeout(0.5)
-        while not self._stop.is_set():
+        while not self._stop_ev.is_set():
             try:
                 data, addr = s.recvfrom(2048)
             except (socket.timeout, TimeoutError):
@@ -814,7 +836,7 @@ class InputReceiver(_BoundThread):
             return None
 
     def stop(self) -> None:
-        self._stop.set()
+        self._stop_ev.set()
         if self._sock is not None:
             try:
                 self._sock.close()
@@ -839,6 +861,7 @@ class ControlClient:
         #   握手成功后立刻恢复成正常超时(timeout), 不影响后续收发。
         self.connect_timeout = float(connect_timeout or timeout)
         self._sock: socket.socket | None = None
+        self._rxbuf = b""          # ★ 0.5.27: TCP 逐行读的余量(一行跨包/多行同包)
         self.clock = ClockSync()
         # 连接建立后本端使用的地址 (ip, port)。**这是最可靠的本机地址** ——
         # 它就是"能到达主电脑的那个接口地址", 比靠网段猜测或默认路由准确。
@@ -849,6 +872,7 @@ class ControlClient:
         self.negotiated_minor: int | None = None
 
     def connect(self) -> bool:
+        self._rxbuf = b""
         try:
             s = socket.create_connection(self.addr,
                                          timeout=self.connect_timeout)
@@ -908,13 +932,15 @@ class ControlClient:
 
     def _recv_line(self) -> str:
         assert self._sock is not None
-        buf = b""
-        while not buf.endswith(b"\n"):
+        # ★ 0.5.27: 余量留在 self._rxbuf —— 以前每次读新建 buf, 一次 recv 里
+        #   多出来的下一行会被丢掉(两行同包 → 第二行永久丢失/整体错位)
+        while b"\n" not in self._rxbuf:
             chunk = self._sock.recv(4096)
             if not chunk:
                 break
-            buf += chunk
-        return buf.decode("utf-8", errors="replace").strip()
+            self._rxbuf += chunk
+        line, _, self._rxbuf = self._rxbuf.partition(b"\n")
+        return line.decode("utf-8", errors="replace").strip()
 
     def sync_clock(self, rounds: int = 8) -> ClockSync:
         """NTP 四时间戳对时。客户端为 time1/time4, server 为 time2/time3。
@@ -937,8 +963,13 @@ class ControlClient:
             t4 = now_us()
             parts = line.split()
             if len(parts) == 4 and parts[0] == "SYNCREPLY":
-                _t1, t2, t3 = int(parts[1]), int(parts[2]), int(parts[3])
-                self.clock.update(t1, t2, t3, t4)
+                try:
+                    echo_t1, t2, t3 = int(parts[1]), int(parts[2]), int(parts[3])
+                except ValueError:
+                    continue
+                # ★ 0.5.27: 回显的 t1 对不上 = 错位的一轮(旧回复), 不能拿来算 offset
+                if echo_t1 == t1:
+                    self.clock.update(t1, t2, t3, t4)
             time.sleep(0.05)
         return self.clock
 
@@ -970,7 +1001,9 @@ class ControlClient:
                 except ValueError:
                     continue
             if line.startswith("SHAPEACK"):
-                continue          # 旧版对端: 没有几何可给
+                # ★ 0.5.27: 旧版对端只回 SHAPEACK 一行 —— 以前 continue 再读
+                #   下一行会阻塞到超时抛 TimeoutError; 这里直接返回 None
+                return None
             if not line:
                 break
         return None
@@ -1024,15 +1057,19 @@ class ControlServer(_BoundThread):
         self.own_shape = (x, y, w, h)
 
     @staticmethod
-    def _recv_line_conn(conn: socket.socket) -> str:
-        """从指定连接读一行(供握手阶段使用, 此时还没有逐行缓冲)。"""
-        buf = b""
-        while not buf.endswith(b"\n"):
+    def _recv_line_conn(conn: socket.socket, buf: bytes = b"") -> tuple:
+        """从指定连接读一行(供握手阶段使用), 返回 (行文本, 剩余字节)。
+
+        ★ 0.5.27: 返回剩余字节, 交回 _serve 的 buf 继续用 —— 以前一行之后的
+          多余字节直接丢掉(两行同包 → 第二行丢失)。
+        """
+        while b"\n" not in buf:
             chunk = conn.recv(4096)
             if not chunk:
                 break
             buf += chunk
-        return buf.decode("utf-8", errors="replace").strip()
+        line, _, rest = buf.partition(b"\n")
+        return line.decode("utf-8", errors="replace").strip(), rest
 
     def run(self) -> None:
         # 绑定已在 bind_now() 里完成(基类存 self._sock)。若这里再 bind 一次,
@@ -1045,7 +1082,7 @@ class ControlServer(_BoundThread):
             self._sock = s
         s.listen(1)
         s.settimeout(0.5)
-        while not self._stop.is_set():
+        while not self._stop_ev.is_set():
             try:
                 conn, addr = s.accept()
             except (socket.timeout, TimeoutError):
@@ -1093,7 +1130,7 @@ class ControlServer(_BoundThread):
         #   之前没有协商: 两端版本不同时行为差异(如新的 SHAPE 消息)会造成
         #   静默错位。major 不匹配必须明确拒绝, 让对端"看到"不兼容。
         try:
-            line = self._recv_line_conn(conn)
+            line, buf = self._recv_line_conn(conn, buf)
         except OSError:
             return
         hello_parts = line.split()
@@ -1124,7 +1161,7 @@ class ControlServer(_BoundThread):
         # 所以不超过 IDLE_TIMEOUT_S(默认 10s)。
         conn.settimeout(min(10.0, self.IDLE_TIMEOUT_S))
         last_rx = time.monotonic()
-        while not self._stop.is_set():
+        while not self._stop_ev.is_set():
             try:
                 chunk = conn.recv(4096)
             except (socket.timeout, TimeoutError):

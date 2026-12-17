@@ -41,7 +41,12 @@ def parse_version(text: str) -> tuple[int, ...]:
     """
     if not text:
         return ()
-    nums = re.findall(r"\d+", str(text))
+    # ★ 0.5.27: 先砍掉预发布/构建后缀(-beta1 / +build) —— 以前把后缀里的数字
+    #   也收进元组, 0.4.6-beta1 → (0,4,6,1) 反而比正式版 (0,4,6) 大
+    head = re.split(r"[-+]", str(text).strip(), 1)[0]
+    nums = re.findall(r"\d+", head)
+    if not nums:
+        nums = re.findall(r"\d+", str(text))     # 整串只有一个后缀数字时的兜底
     if not nums:
         return ()
     return tuple(int(n) for n in nums[:4])
@@ -75,7 +80,9 @@ def fetch_latest(timeout: float = _TIMEOUT_S) -> dict | None:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             if getattr(resp, "status", 200) != 200:
                 return None
-            raw = resp.read(256 * 1024)
+            # ★ 0.5.27: 读全(上限 4MB) —— 以前只读 256KB, release notes 长一点
+            #   就被截断成非法 JSON → 更新检查静默失败 6 小时
+            raw = resp.read(4 * 1024 * 1024)
         data = json.loads(raw.decode("utf-8", errors="replace"))
     except Exception:  # noqa: BLE001
         return None

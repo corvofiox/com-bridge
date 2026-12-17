@@ -117,6 +117,10 @@ def find_existing_window() -> int:
             title = buf.value
             if not title.startswith(WINDOW_TITLE_MARK):
                 return True
+            # ★ 0.5.27: 次级窗口("Com Bridge · 实时状态"/"日志")也以同一前缀
+            #   开头 —— 只认主窗口(标题不含 "·"), 否则可能只唤起次级窗口
+            if "·" in title:
+                return True
             # 排除我们自己的（第二个实例还没建窗口，所以不会误匹配）
             pid = wintypes.DWORD()
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))

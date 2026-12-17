@@ -101,7 +101,8 @@ def test_renderer_keeps_pending_tail():
     src = inspect.getsource(audio_mod.LoopbackRenderer.write)
     assert "_pending" in src, "必须缓存未写完的尾部"
     # 关键: 不能再只有 memmove 前 n 帧就完事
-    assert "self._pending = pcm[n * self.block_align:]" in src, \
+    assert ("self._pending = pcm[n * self.block_align:]" in src
+            or ("pcm[n * self.block_align:]" in src and "self._pending = tail" in src)), \
         "必须把剩余部分存进 _pending"
 
 

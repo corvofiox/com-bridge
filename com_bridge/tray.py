@@ -235,6 +235,7 @@ def _make_channel_icon(dot_color, size: int = 16,
     hbm = 0
     hbm_mask = 0
     hicon = 0
+    old_bmp = 0
     try:
         gdi32.CreateDIBSection.restype = wintypes.HBITMAP
         gdi32.CreateDIBSection.argtypes = [
@@ -303,7 +304,7 @@ def _make_channel_icon(dot_color, size: int = 16,
                                      ctypes.byref(bits), None, 0)
         if not hbm or not bits.value:
             return 0
-        gdi32.SelectObject(hdc, hbm)
+        old_bmp = gdi32.SelectObject(hdc, hbm)   # ★ 0.5.27: 记下旧位图, finally 选回
 
         body = BODY_DARK if dark_taskbar else BODY_LIGHT
         br, bg, bb = body
@@ -422,6 +423,13 @@ def _make_channel_icon(dot_color, size: int = 16,
             pass
         try:
             if hbm:
+                # ★ 0.5.27: hbm 还选在 hdc 里时 DeleteObject 会失败(每 500ms 漏
+                #   一个 HBITMAP → 约 1 小时撞 10k GDI 句柄上限)
+                if old_bmp:
+                    try:
+                        gdi32.SelectObject(hdc, old_bmp)
+                    except Exception:  # noqa: BLE001
+                        pass
                 gdi32.DeleteObject(hbm)
         except Exception:  # noqa: BLE001
             pass
@@ -462,6 +470,7 @@ def _make_dot_icon(color: tuple[int, int, int],
     hbm = 0
     hbm_mask = 0
     hicon = 0
+    old_bmp = 0
     try:
         # ---- 先声明所有签名(坑1: 必须在调用之前) ----
         gdi32.CreateDIBSection.restype = wintypes.HBITMAP
@@ -534,7 +543,7 @@ def _make_dot_icon(color: tuple[int, int, int],
                                      ctypes.byref(bits), None, 0)
         if not hbm or not bits.value:
             return 0
-        gdi32.SelectObject(hdc, hbm)
+        old_bmp = gdi32.SelectObject(hdc, hbm)   # ★ 0.5.27: 同上, 选回旧位图才能删
 
         br, bg, bb = color
         total = size * size
@@ -590,6 +599,13 @@ def _make_dot_icon(color: tuple[int, int, int],
             pass
         try:
             if hbm:
+                # ★ 0.5.27: hbm 还选在 hdc 里时 DeleteObject 会失败(每 500ms 漏
+                #   一个 HBITMAP → 约 1 小时撞 10k GDI 句柄上限)
+                if old_bmp:
+                    try:
+                        gdi32.SelectObject(hdc, old_bmp)
+                    except Exception:  # noqa: BLE001
+                        pass
                 gdi32.DeleteObject(hbm)
         except Exception:  # noqa: BLE001
             pass
@@ -671,6 +687,7 @@ class TrayIcon:
           text     tooltip 文本
           state    上面三种之一; 省略时 running=True -> connected, False -> off
         """
+        prev = (self.running, self.state, self.tooltip)
         self.running = running
         if state is None:
             state = "connected" if running else "off"
@@ -679,7 +696,9 @@ class TrayIcon:
         self.state = state
         if text:
             self.tooltip = text
-        if self._hwnd:
+        # ★ 0.5.27: 状态没变就别投递 —— gui 每 500ms 调一次, 以前每次都要
+        #   重建图标(重画 + 泄漏 GDI), 白白 2 次/秒
+        if self._hwnd and (self.running, self.state, self.tooltip) != prev:
             # 通过消息让托盘线程自己更新(避免跨线程操作 GDI 对象)
             user32.PostMessageW(self._hwnd, WM_TRAYICON + 1,
                                 1 if running else 0, 0)
@@ -706,10 +725,12 @@ class TrayIcon:
             if not atom:
                 self._ready.set()
                 return
-            # message-only 窗口(HWND_MESSAGE = -3): 不显示, 只收消息
+            # ★ 0.5.27: 用隐藏的**顶层**窗口(不用 HWND_MESSAGE=-3): message-only
+            #   窗口收不到广播消息, 资源管理器重启后 TaskbarCreated 永远不会到,
+            #   托盘图标就永久消失了
             self._hwnd = user32.CreateWindowExW(
                 0, cls_name, "ComBridgeTray", WS_OVERLAPPED,
-                0, 0, 0, 0, wintypes.HWND(-3), None, hinst, None)
+                0, 0, 0, 0, None, None, hinst, None)
             if not self._hwnd:
                 self._ready.set()
                 return
@@ -882,6 +903,12 @@ class TrayIcon:
                 return 0
             if msg == WM_DESTROY:
                 self._remove_icon()
+                if self._hicon:
+                    try:
+                        user32.DestroyIcon(self._hicon)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self._hicon = 0
                 user32.PostQuitMessage(0)
                 return 0
         except Exception:  # noqa: BLE001

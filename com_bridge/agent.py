@@ -558,7 +558,9 @@ class Agent:
             target=self._capture_loop, daemon=True, name="AgentCapture"
         )
         cap_thread.start()
-        self._threads = [cap_thread]
+        # ★ 0.5.27: 用 append, 别覆盖 —— _start_punch_heartbeat 已经把两个
+        #   线程 append 进 _threads, 以前被这行赋值冲掉, stop() 永远 join 不到
+        self._threads.append(cap_thread)
 
         # 5. 周期性重新对时
         sync_thread = threading.Thread(
@@ -670,6 +672,9 @@ class Agent:
         self._capture_t0 = time.monotonic()
         self._silence_anchor_qpc = None       # 静音补包锚点(本地 QPC 域, µs)
         while not self._stop.is_set():
+            # ★ 0.5.27: 每轮重取 clock —— 重连会新建 ControlClient/ClockSync,
+            #   缓存旧对象会让重连后的对时结果永远用不上
+            clock = self._clock_now()
             _in_sil = getattr(self, "_silence_ticks", 0) >= 2
             r = cap.read(timeout_s=0.002 if _in_sil else 0.031)
             if r is None:
@@ -876,6 +881,11 @@ class Agent:
                 self._max_qpc_delta_us = 0.0
         cap.stop()
 
+    def _clock_now(self):
+        """当前控制通道的 ClockSync; 没连上 → None(0.5.27: 不缓存, 重连会换新对象)。"""
+        c = self._control
+        return c.clock if c is not None else None
+
     def _tone_loop(self, cap, clock) -> None:
         """合成正弦, 按 cap 的实际格式打包发送(自环测试用)。
 
@@ -912,6 +922,7 @@ class Agent:
         #     只需 ±0.1% 微调, 音调自然准确。
         prebuffer_frames = int(rate * getattr(self, "prebuffer_s", 0.06))
         while not self._stop.is_set():
+            clock = self._clock_now()          # ★ 0.5.27: 重连后取新 ClockSync
             # catch-up: 目标帧数 = 已过时间 × 有效供给速率 + 起播预发量
             now = time.monotonic()
             target = int((now - start_t) * eff_rate) + prebuffer_frames
@@ -986,13 +997,17 @@ class Agent:
         while not self._stop.is_set():
             if self._stop.wait(5.0):
                 break
-            try:
-                self._control.sync_clock(rounds=4)
-                backoff = 2.0
-                continue
-            except (ConnectionError, OSError):
-                # 控制通道断了: 尝试重建
-                pass
+            ctrl0 = self._control
+            if ctrl0 is not None and getattr(ctrl0, "_sock", None) is not None:
+                try:
+                    ctrl0.sync_clock(rounds=4)
+                    backoff = 2.0
+                    continue
+                except (ConnectionError, OSError):
+                    # 控制通道断了: 尝试重建
+                    pass
+            # ★ 0.5.27: 已断开(_sock 为 None)时不再先对已关连接调 sync_clock
+            #   (立即抛错刷日志) —— 以前那样每轮多等两次, 重连间隔变 ~10s
             host = self.server_host
             if not host:
                 break
@@ -1007,6 +1022,7 @@ class Agent:
             backoff = self.HOST_RETRY_INTERVAL_S
             if self._stop.is_set():
                 break
+            ctrl = None
             try:
                 self._control.close()
                 ctrl = ControlClient(
@@ -1032,10 +1048,14 @@ class Agent:
                 backoff = 2.0
             except (ConnectionError, OSError) as exc:
                 print(f"[agent] 重连异常: {exc}", flush=True)
-                try:
-                    self._control.close()
-                except Exception:  # noqa: BLE001
-                    pass
+                # ★ 0.5.27: 半握手失败时新建的 ctrl 也要关(以前只关旧的
+                #   self._control —— 新连上的 socket 漏掉)
+                for _c in (ctrl, self._control):
+                    if _c is not None:
+                        try:
+                            _c.close()
+                        except Exception:  # noqa: BLE001
+                            pass
 
     def _note_uipi(self) -> None:
         """节流检测"前台是提权窗口 -> 注入正被 UIPI 拦截"并计数/提示。
@@ -1434,13 +1454,19 @@ class Agent:
         其源地址一定是通的, 用它最可靠。
         """
         host = addr[0] if addr else None
+        port = int(addr[1]) if (addr and len(addr) > 1) else None
         if not host or self._input_tx is None:
             return
-        if self._input_tx.addr[0] == host:
+        cur = self._input_tx.addr
+        if port is None:
+            port = cur[1]
+        if cur[0] == host and cur[1] == port:
             return
-        old = self._input_tx.addr[0]
-        self._input_tx.set_addr(host)
-        print(f"[agent] 由主电脑心跳学到地址 {host} (原 {old}) "
+        old = cur
+        # ★ 0.5.27: 必须连端口一起用 —— 对端在 NAT 后时心跳源端口是映射端口,
+        #   继续往旧端口发会被 NAT 丢掉(server 侧早已这样)
+        self._input_tx.set_addr(host, port)
+        print(f"[agent] 由主电脑心跳学到地址 {host}:{port} (原 {old}) "
               f"-> 切换回传目标", flush=True)
 
     def _on_server_side(self, side: str) -> None:
@@ -1791,6 +1817,7 @@ class Agent:
                 IAudioEndpointVolume._iid_, CLSCTX_ALL, None
             ).QueryInterface(IAudioEndpointVolume)
             vol.SetMute(1, None)
+            self._muted = True            # ★ 0.5.27: 只有真的静过音, stop() 才取消静音
             print("[agent] 本机扬声器已静音(用户已接受)", flush=True)
         except Exception as exc:  # noqa: BLE001
             print(f"[agent] 本机静音失败: {exc}", flush=True)
@@ -1807,6 +1834,7 @@ class Agent:
                 IAudioEndpointVolume._iid_, CLSCTX_ALL, None
             ).QueryInterface(IAudioEndpointVolume)
             vol.SetMute(0, None)
+            self._muted = False
             print("[agent] 本机扬声器已取消静音", flush=True)
         except Exception as exc:  # noqa: BLE001
             print(f"[agent] 取消静音失败: {exc}", flush=True)
@@ -1848,7 +1876,9 @@ class Agent:
         self._clip_tx = None
         if self._cap is not None:
             self._cap.stop()
-        if self.mute_local:
+        if getattr(self, "_muted", False):
+            # ★ 0.5.27: 只在真静过音时恢复 —— 以前只要 mute_local 配置为真就
+            #   无条件 unmute, 启动等待期间取消会把用户自己手动的静音解掉
             self.unmute_local()
         print(
             f"[agent] 停止: sent={self.stats['frames_sent']} 帧 "

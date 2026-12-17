@@ -139,13 +139,24 @@ class ClipboardSync:
             self.stats["errors"] = self.stats.get("errors", 0) + 1
 
     def _send_files(self, paths: list[str]) -> None:
-        from .clip_transfer import collect_sources
+        from .clip_transfer import (MAX_FILES, MAX_FILE_BYTES,
+                                    collect_sources)
         entries, total, warnings = collect_sources(paths)
         if warnings:
             # 只打前几条: 整目录只有一个不可读文件时不要刷屏
             print(f"[clip] 文件清单警告 {len(warnings)} 条: "
                   f"{'; '.join(warnings[:3])}", flush=True)
         if not entries:
+            return
+        # ★ 0.5.27: 复制阶段就卡上限 —— 以前只在粘贴拉取时才报"文件过多/过大",
+        #   复制时看起来成功, 对端却挂着永远拉不下来的清单。
+        if len(entries) > MAX_FILES:
+            print(f"[clip] !! 文件数过多({len(entries)} > {MAX_FILES})，本次不发送",
+                  flush=True)
+            return
+        if total > MAX_FILE_BYTES:
+            print(f"[clip] !! 文件总量过大({total} 字节)，本次不发送",
+                  flush=True)
             return
         # ★ 0.5.18: 不再按内容摘要去重 —— 用户要求"每次重新复制都要重新刷新
         #   传输清单"。上一轮拉完/清理后, 对端剪贴板里的路径已经作废; 再复制
@@ -162,6 +173,9 @@ class ClipboardSync:
             return
         try:
             self._on_files(blob, entries)
+            # ★ 0.5.27: 发过文件后清掉文本去重哈希 —— 否则"文本A → 文件 → 文本A"
+            #   时第三份文本会因为 h == _last_hash 被当成重复丢掉
+            self._last_hash = b""
             self.stats["files_sent"] = self.stats.get("files_sent", 0) + 1
             print(f"[clip] 复制了 {len(entries)} 个文件({total} 字节) -> 已发清单"
                   f"(粘贴时再传)", flush=True)

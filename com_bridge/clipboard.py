@@ -111,6 +111,8 @@ kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
 kernel32.GlobalUnlock.restype = wintypes.BOOL
 kernel32.GlobalSize.argtypes = [wintypes.HGLOBAL]
 kernel32.GlobalSize.restype = ctypes.c_size_t
+kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+kernel32.GlobalFree.restype = wintypes.HGLOBAL
 shell32.DragQueryFileW.argtypes = [wintypes.HANDLE, wintypes.UINT,
                                    wintypes.LPWSTR, wintypes.UINT]
 shell32.DragQueryFileW.restype = wintypes.UINT
@@ -205,6 +207,10 @@ def _alloc_global(data: bytes, zero_pad: int = 8) -> int:
         return 0
     ptr = kernel32.GlobalLock(h)
     if not ptr:
+        try:
+            kernel32.GlobalFree(h)      # ★ 0.5.27: GlobalLock 失败要释放, 别漏句柄
+        except Exception:  # noqa: BLE001
+            pass
         return 0
     try:
         ctypes.memmove(ptr, data, n)
@@ -213,6 +219,21 @@ def _alloc_global(data: bytes, zero_pad: int = 8) -> int:
     finally:
         kernel32.GlobalUnlock(h)
     return int(h)
+
+
+def _set_clip_fmt(fmt: int, h: int) -> bool:
+    """SetClipboardData; ★ 0.5.27: 失败时系统不接管 h, 必须 GlobalFree 掉。"""
+    try:
+        if h and user32.SetClipboardData(fmt, h):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    if h:
+        try:
+            kernel32.GlobalFree(h)
+        except Exception:  # noqa: BLE001
+            pass
+    return False
 
 
 # --- 采样 -------------------------------------------------------------
@@ -479,10 +500,12 @@ def apply(payload: dict[str, bytes], timeout_s: float = 0.0) -> bool:
         if txt:
             try:
                 s = txt.decode("utf-8", errors="ignore").replace("\n", "\r\n")
-                data = (s + "\x00").encode("utf-16-le")
-                if len(data) <= MAX_TEXT:
-                    h = _alloc_global(data)
-                    if h and user32.SetClipboardData(CF_UNICODETEXT, h):
+                # ★ 0.5.27: 口径与 sample() 对齐 —— MAX_TEXT 按 UTF-8 字节算,
+                #   不能拿 UTF-16LE 编码后的长度判(纯 ASCII 会变成 2 倍 → 大文本
+                #   采样端通过、接收端被静默丢掉还把本机剪贴板清空了)
+                if len(s.encode("utf-8", errors="ignore")) <= MAX_TEXT:
+                    data = (s + "\x00").encode("utf-16-le")
+                    if _set_clip_fmt(CF_UNICODETEXT, _alloc_global(data)):
                         wrote = True
             except Exception:  # noqa: BLE001
                 pass
@@ -491,10 +514,9 @@ def apply(payload: dict[str, bytes], timeout_s: float = 0.0) -> bool:
         if html and hf:
             try:
                 s = html.decode("utf-8", errors="ignore").replace("\n", "\r\n")
-                data = (s + "\x00").encode("utf-8")
-                if len(data) <= MAX_TEXT:
-                    h = _alloc_global(data)
-                    if h and user32.SetClipboardData(hf, h):
+                if len(s.encode("utf-8", errors="ignore")) <= MAX_TEXT:
+                    data = (s + "\x00").encode("utf-8")
+                    if _set_clip_fmt(hf, _alloc_global(data)):
                         wrote = True
             except Exception:  # noqa: BLE001
                 pass
@@ -505,8 +527,7 @@ def apply(payload: dict[str, bytes], timeout_s: float = 0.0) -> bool:
             pf = _png_format()
             if pf and len(png) <= MAX_PAYLOAD:
                 try:
-                    h = _alloc_global(png)
-                    if h and user32.SetClipboardData(pf, h):
+                    if _set_clip_fmt(pf, _alloc_global(png)):
                         wrote = True
                 except Exception:  # noqa: BLE001
                     pass
@@ -516,8 +537,7 @@ def apply(payload: dict[str, bytes], timeout_s: float = 0.0) -> bool:
         if bmp and len(bmp) >= 40:
             try:
                 if len(bmp) <= MAX_PAYLOAD:
-                    h = _alloc_global(bmp)
-                    if h and user32.SetClipboardData(CF_DIB, h):
+                    if _set_clip_fmt(CF_DIB, _alloc_global(bmp)):
                         wrote = True
             except Exception:  # noqa: BLE001
                 pass
@@ -536,9 +556,7 @@ def apply(payload: dict[str, bytes], timeout_s: float = 0.0) -> bool:
             # 所有权标记: 只有 1 字节, 目的就是让 is_owned_by_us() 认出来
             of = ownership_format()
             if of:
-                h = _alloc_global(b"\x01")
-                if h:
-                    user32.SetClipboardData(of, h)
+                _set_clip_fmt(of, _alloc_global(b"\x01"))
         ok = wrote
     finally:
         _close_clipboard()
@@ -558,9 +576,7 @@ def set_files(paths: list[str]) -> bool:
         if ok:
             of = ownership_format()
             if of:
-                h = _alloc_global(b"\x01")
-                if h:
-                    user32.SetClipboardData(of, h)
+                _set_clip_fmt(of, _alloc_global(b"\x01"))
         return ok
     finally:
         _close_clipboard()
@@ -579,7 +595,7 @@ def _set_hdrop_locked(paths: list[str]) -> bool:
         h = _alloc_global(data)
         if not h:
             return False
-        return bool(user32.SetClipboardData(CF_HDROP, h))
+        return _set_clip_fmt(CF_HDROP, h)
     except Exception:  # noqa: BLE001
         return False
 
@@ -653,20 +669,30 @@ _render_lock = threading.Lock()
 _render_hwnd = None
 _render_ready = threading.Event()
 _render_pending = None           # list[str] | None: 延迟渲染待交的路径
-_render_hooks = {"rendered": None, "cleared": None, "prepare": None}
+_render_hooks = {"rendered": None, "cleared": None, "prepare": None,
+                 "mark": None}
 
 
-def set_files_hooks(rendered=None, cleared=None, prepare=None) -> None:
+def set_files_hooks(rendered=None, cleared=None, prepare=None, mark=None) -> None:
     """登记延迟渲染回调(由 clip_transfer 挂上)。
 
     prepare(paths):  交出 HDROP 之前调 —— 懒加载批次要在这时把文件从对端拉过来
                      (可以阻塞; 返回 False = 没准备好, 本次粘贴失败)
-    rendered(paths): 有人来取文件列表了(Explorer 粘贴开始)
+    rendered(paths): 有人来取文件列表了(Explorer 粘贴开始) —— 异步线程
     cleared(paths):  剪贴板被别的程序替换/清空(这批文件没人再粘了)
+    mark(paths):     与 rendered 同时但**同步**调(wndproc 线程里) —— 0.5.27:
+                     先把批次标成已粘贴, 免得紧随其后的 cleared 异步线程看到
+                     rendered=False 把 Explorer 正在拷的源文件删了
     """
     _render_hooks["rendered"] = rendered
     _render_hooks["cleared"] = cleared
     _render_hooks["prepare"] = prepare
+    _render_hooks["mark"] = mark
+
+
+def pending_paths() -> list | None:
+    """当前延迟渲染挂着的路径列表(没挂着 → None)。"""
+    return list(_render_pending) if _render_pending else None
 
 
 def _fire_render_hook(name, *args) -> None:
@@ -750,6 +776,12 @@ def _render_wndproc(hwnd, msg, wparam, lparam):
                 except Exception:  # noqa: BLE001
                     pass
                 if ok_set:
+                    mark = _render_hooks.get("mark")
+                    if mark is not None:
+                        try:
+                            mark(list(_render_pending))   # 同步标记(0.5.27)
+                        except Exception:  # noqa: BLE001
+                            pass
                     _fire_render_hook("rendered", list(_render_pending))
             return 0
         if msg == WM_RENDERALLFORMATS:

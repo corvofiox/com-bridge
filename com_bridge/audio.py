@@ -209,17 +209,29 @@ class LoopbackCapture:
         while True:
             try:
                 ptr, frames, flags, devpos, qpc = self._cap.GetBuffer()
-            except OSError:
+            except Exception:  # noqa: BLE001  ★ 0.5.27: pycaw 抛 comtypes.COMError
+                # (不是 OSError —— 以前捕不到, 换默认设备/拔耳机时采集线程直接死)
                 return None
             if frames == 0:
-                self._cap.ReleaseBuffer(0)
+                try:
+                    self._cap.ReleaseBuffer(0)
+                except Exception:  # noqa: BLE001
+                    return None
                 self.empty_reads += 1
                 if time.monotonic() >= deadline:
                     return None
                 time.sleep(0.003)
                 continue
-            raw = ctypes.string_at(ptr, frames * self.block_align)
-            self._cap.ReleaseBuffer(frames)
+            if flags & AUDCLNT_BUFFERFLAGS_SILENT:
+                # ★ 0.5.27: SILENT 标志下缓冲内容未定义(规范要求当静音忽略实际
+                #   数据) —— 照原样发会把残留旧样本当静音发出去
+                raw = b"\x00" * (frames * self.block_align)
+            else:
+                raw = ctypes.string_at(ptr, frames * self.block_align)
+            try:
+                self._cap.ReleaseBuffer(frames)
+            except Exception:  # noqa: BLE001
+                return None
             self.total_frames += frames
             if frames > self.max_chunk_frames:
                 self.max_chunk_frames = frames
@@ -333,6 +345,8 @@ class BoundaryFader:
             else:
                 out_parts.append(self._bytes(hold))
 
+        # 注: 没有暂存尾巴(首块/刚 flush)时不淡入 —— 保持"持续有声零改动"的约定
+        # (tests/test_boundary_fader.py::test_no_alteration_when_continuously_loud)。
         self._was_silent = now_silent
         # 新的尾部暂存起来(等下一块决定淡入/淡出)
         if cur.shape[0] <= self.fade_frames:
@@ -464,31 +478,49 @@ class LoopbackRenderer:
         frames = len(pcm) // self.block_align
         if frames == 0:
             return 0
-        pad = self._ac.GetCurrentPadding()
+        try:
+            pad = self._ac.GetCurrentPadding()
+        except Exception:  # noqa: BLE001  ★ 0.5.27: 设备失效(COMError)别让渲染线程死
+            return 0
         avail = self.buffer_frames - pad
         n = min(frames, avail)
         if n <= 0:
             # 一点空间都没有: 整段留到下一轮(不能丢)
             # ★ 0.5.23: 但要有上限 —— 设备卡死时每轮都会再塞进来, 之前内存
             #   无限涨且 _pending+pcm 拼接是 O(n^2)。
+            # ★ 0.5.27: 上限必须按 block_align 对齐 —— 切在帧中间会让之后所有
+            #   样本声道错位(5.1/7.1 的 24/18 字节帧非 2 的幂)
             cap = max(self.buffer_frames * self.block_align * 4, 1 << 20)
+            cap -= cap % self.block_align
             if len(pcm) > cap:
                 pcm = pcm[-cap:]
             self._pending = pcm
             return 0
-        ptr = self._rc.GetBuffer(n)
-        ctypes.memmove(ptr, pcm[: n * self.block_align], n * self.block_align)
-        self._rc.ReleaseBuffer(n, 0)
+        try:
+            ptr = self._rc.GetBuffer(n)
+            ctypes.memmove(ptr, pcm[: n * self.block_align],
+                           n * self.block_align)
+            self._rc.ReleaseBuffer(n, 0)
+        except Exception:  # noqa: BLE001
+            return 0
         # ★ 没写完的尾部留到下一轮, 绝不丢弃
         if n < frames:
-            self._pending = pcm[n * self.block_align:]
+            tail = pcm[n * self.block_align:]
+            cap = max(self.buffer_frames * self.block_align * 4, 1 << 20)
+            cap -= cap % self.block_align
+            if len(tail) > cap:
+                tail = tail[-cap:]
+            self._pending = tail
             self._pending_carry += 1
         return n
 
     def available_frames(self) -> int:
         if self._ac is None:
             return 0
-        return self.buffer_frames - self._ac.GetCurrentPadding()
+        try:
+            return self.buffer_frames - self._ac.GetCurrentPadding()
+        except Exception:  # noqa: BLE001
+            return 0
 
     def device_position(self):
         """设备已播放位置: (pos_units, qpc_100ns) 或 None。

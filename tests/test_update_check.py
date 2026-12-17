@@ -32,7 +32,10 @@ def test_is_newer(candidate, current, expected):
 
 def test_parse_version_handles_prefixes_and_suffixes():
     assert uc.parse_version("v0.4.6") == (0, 4, 6)
-    assert uc.parse_version("0.4.6-beta1") == (0, 4, 6, 1)
+    # ★ 0.5.27: 预发布后缀里的数字不再混进版本元组 —— 0.4.6-beta1 不该比
+    #   正式版 0.4.6 "更新"
+    assert uc.parse_version("0.4.6-beta1") == (0, 4, 6)
+    assert uc.is_newer("v0.5.27-beta1", "0.5.27") is False
     assert uc.parse_version("garbage") == ()
 
 

@@ -727,7 +727,24 @@ def position_fraction(x: int, y: int, side: str,
             break
     if m is None:
         m = _bounds_of(ms)
-    if side in ("left", "right"):
+    # ★ 0.5.27: 跨越边上有**多块**显示器时, 按各屏切向长度加权分摊 [0,1] ——
+    #   与 fraction_to_pixel 的还原完全互逆(以前用单屏归一化: 上下叠放的两块
+    #   屏会算出同一个 f, 落点永远落在第一块/错屏)
+    vertical = side in ("left", "right")
+    edges = _edge_monitors(side, ms)
+    if len(edges) > 1 and any(r is m for r in edges):
+        edges = sorted(edges, key=(lambda r: (r.top, r.height)) if vertical
+                       else (lambda r: (r.left, r.width)))
+        total = sum((r.height if vertical else r.width) for r in edges) or 1
+        acc = 0
+        for r in edges:
+            sp = r.height if vertical else r.width
+            if r is m:
+                coord = y if vertical else x
+                org = r.top if vertical else r.left
+                return (acc + (coord - org + 0.5)) / max(1, total)
+            acc += sp
+    if vertical:
         return (y - m.top + 0.5) / max(1, m.height)
     return (x - m.left + 0.5) / max(1, m.width)
 
@@ -1007,9 +1024,9 @@ class RawInputListener(threading.Thread):
         #   的实测说明), 拿它算"事件从捕获到注入花了多久"会被量化误差淹没。
         from .clock import now_us
         ts = now_us()
-        if rm.usFlags & 0x01:  # MOUSE_MOVE_ABSOLUTE
-            return
-        if rm.lLastX or rm.lLastY:
+        if not (rm.usFlags & 0x01) and (rm.lLastX or rm.lLastY):
+            # ★ 0.5.27: MOUSE_MOVE_ABSOLUTE(远程桌面/数位板/绝对定位设备)只是
+            #   没有相对位移可报 —— 之前直接 return 把同包里的按键/滚轮也丢了
             from .protocol import InputEvent
             self._on_event(InputEvent(EV_MOUSE_MOVE_REL, 0, 0, rm.lLastX, rm.lLastY, ts))
         bf = rm.usButtonFlags
@@ -1115,12 +1132,45 @@ class RawInputListener(threading.Thread):
         self._ready.set()
 
         msg = wintypes.MSG()
-        while self._running:
-            r = user32.GetMessageW(byref(msg), None, 0, 0)
-            if r == 0 or r == -1:
-                break
-            user32.TranslateMessage(byref(msg))
-            user32.DispatchMessageW(byref(msg))
+        try:
+            while self._running:
+                r = user32.GetMessageW(byref(msg), None, 0, 0)
+                if r == 0 or r == -1:
+                    break
+                user32.TranslateMessage(byref(msg))
+                user32.DispatchMessageW(byref(msg))
+        finally:
+            # ★ 0.5.27: 退出时注销 RawInput / 销毁窗口 / 反注册窗口类 ——
+            #   以前只有注册没有注销, 反复启停会一直泄漏窗口类与窗口句柄
+            self._cleanup_raw()
+
+    def _cleanup_raw(self) -> None:
+        try:
+            for usage in (0x02, 0x06):
+                u = RAWINPUTDEVICE()
+                u.usUsagePage = 0x01
+                u.usUsage = usage
+                u.dwFlags = RIDEV_REMOVE
+                u.hwndTarget = None
+                user32.RegisterRawInputDevices(byref(u), 1,
+                                               ctypes.sizeof(RAWINPUTDEVICE))
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            hwnd = getattr(self, "_hwnd", None)
+            if hwnd:
+                user32.DestroyWindow(hwnd)
+                self._hwnd = None
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            name = getattr(self, "_class_name", "")
+            if name:
+                user32.UnregisterClassW.argtypes = [ctypes.c_wchar_p,
+                                                    ctypes.c_void_p]
+                user32.UnregisterClassW(name, kernel32.GetModuleHandleW(None))
+        except Exception:  # noqa: BLE001
+            pass
 
     def stop(self) -> None:
         self._running = False

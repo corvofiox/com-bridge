@@ -79,7 +79,13 @@ class ClockRateEstimator:
         if self._last_note_t is not None:
             if t < self._last_note_t - 1.0:
                 # 时间大幅倒退(时钟重置/重连): 旧样本全部作废
-                self.reset()
+                # ★ 0.5.27: 不能调 self.reset() —— 它要再拿同一把非重入锁 →
+                #   note() 永久死锁(实测 note(100,..) 后 note(50,..) 永不返回)。
+                self._pts.clear()
+                self._last_note_t = None
+                self._last_sample_t = None
+                self._cache = None
+                self._dirty = True
             elif t > self._last_note_t + self.reset_gap_s:
                 # 大断档: 旧数据的"时间轴"断了, 清窗重新估
                 self._pts.clear()
@@ -221,8 +227,13 @@ class EnvelopeRateEstimator:
             if self._last_note_t is not None:
                 if t < self._last_note_t - 1.0:
                     # 时间轴大幅倒退: 样本作废
+                    # ★ 0.5.27: 连 _last_note_t 一起重置 —— 否则之后每笔都还满足
+                    #   "倒退" 判据, 估计器要等到时间追上旧值才能恢复
                     self._rates.clear()
                     self._b_t = None
+                    self._b_c = 0.0
+                    self._last_note_t = None
+                    self._cache = None
                     self._dirty = True
                 elif t - self._last_note_t > self.reset_gap_s:
                     # 大断档: 跨断档的桶不可比 → 重开桶(旧桶仍是有效历史)

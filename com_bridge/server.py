@@ -42,6 +42,7 @@ from .protocol import (
     EV_KEY,
     EV_MOUSE_BUTTON,
     EV_MOUSE_MODS,
+    EV_MOUSE_HWHEEL,
     EV_MOUSE_MOVE_REL,
     EV_MOUSE_PLACE,
     EV_MOUSE_RETURN,
@@ -434,9 +435,14 @@ class Server:
         cur = self._input_tx.addr if self._input_tx is not None else None
         if cur is not None and self._is_lan_peer(cur[0], host):
             if (host, port) != cur:
-                print(f"[server] 心跳源 {host}:{port} 是 NAT 映射地址, 而当前"
-                      f"目标是直连 {cur[0]}:{cur[1]} —— 保持直连(不切换)",
-                      flush=True)
+                # ★ 0.5.27: 心跳 1s 一次 —— 以前每次心跳都打一行, 一天 8.6 万行
+                #   把只留两个文件的日志现场冲没了。同状态 60s 打一次就够。
+                _now = time.monotonic()
+                if _now - getattr(self, "_nat_hb_log_mono", 0.0) > 60.0:
+                    self._nat_hb_log_mono = _now
+                    print(f"[server] 心跳源 {host}:{port} 是 NAT 映射地址, 而当前"
+                          f"目标是直连 {cur[0]}:{cur[1]} —— 保持直连(不切换)",
+                          flush=True)
             return
 
         # 记住打洞学到的地址(仅在允许覆盖时)
@@ -664,6 +670,9 @@ class Server:
                 flush=True,
             )
         if self._input_tx is not None and self.peer_addr == peer_host:
+            # ★ 0.5.27: 地址没变也要确保剪贴板通道知道 peer(首次初始化失败时
+            #   以前永远没机会重试; ClipOutbox 换了 host 会自行重建)
+            self._ensure_clipboard(peer_host)
             return
         if self._input_tx is not None:
             # ★ 已存在发送器时**必须更新地址**而不是直接返回。
@@ -686,6 +695,7 @@ class Server:
                 self.peer_addr = want[0]
                 print(f"[server] 更新输入转发目标 {old[0]}:{old[1]} -> "
                       f"{want[0]}:{want[1]}", flush=True)
+            self._ensure_clipboard(want[0])      # ★ 0.5.27: 剪贴板也要跟新地址
             return
         # ★ 若心跳已经先到(打洞成功), 需要判断哪个地址更好(见 _pick_input_target)
         target = self._pick_input_target(peer_host)
@@ -1101,7 +1111,9 @@ class Server:
                         self._prime_level = level_ms
                         if _settle < self.PRIME_SETTLE_S or _growing:
                             self._peer_priming = round(level_ms, 1)
-                            time.sleep(0.01)
+                            # ★ 0.5.27: 这里持着 self._lock, sleep 太长会挡住
+                            #   _on_peer_audio 的 push(启动突发可能被丢) —— 缩到 2ms
+                            self._stop.wait(0.002)
                             continue
                     if level_ms > 0 or \
                             time.monotonic() - self._start_mono > 1.0:
@@ -1122,7 +1134,7 @@ class Server:
                                   f"水位 -> {level_ms:.0f}ms", flush=True)
                     else:
                         self._peer_priming = round(level_ms, 1)
-                        time.sleep(0.005)
+                        self._stop.wait(0.001)
                         continue
                 # ★★★ 真·断口判据(2026-10-21 新增): **WASAPI 渲染缓冲见底**。
                 #
@@ -1525,8 +1537,13 @@ class Server:
             #   **不许**再进穿越态 —— 否则用户的手只要还贴着边往外推,
             #   下一个位移就又把控制权抢走, 变成每秒一次的前台/捕获抖动
             #   (日志实证见 ENTRY_LOCKOUT_S)。
-            if not self._edge.is_outside and self._entry_blocked():
-                self._edge.reset()
+            if self._entry_blocked():
+                # ★ 0.5.27: 冷静期内一律不许待在/回到穿越态(以前只在
+                #   not is_outside 时检查 → edge 被事件置回 outside 就绕过了)
+                if self._edge.is_outside:
+                    self._force_release("冷静期内仍有朝外位移")
+                else:
+                    self._edge.reset()
                 return
             pushing_out = self._is_outward(dx, dy)
 
@@ -1680,6 +1697,12 @@ class Server:
         if not (h.installed and h.relay):
             return False
         # ★ 穿越态(hider 持前台): probe 不可信, 也不需要用 —— 见上面的说明
+        # ★ 0.5.27: 用 edge.is_outside 判穿越态 —— hider.hidden(_shown) 要等
+        #   _do_hide 里 ~50ms 才置位, 这段窗口里会掉进同步复检(探针最多 0.5s,
+        #   且与后台探针共享 injected_passed 互相污染), 还会把刚跨屏的按键丢掉
+        edge = getattr(self, "_edge", None)
+        if edge is not None and getattr(edge, "is_outside", False):
+            return True
         hider = getattr(self, "_hider", None)
         if hider is not None and getattr(hider, "hidden", False):
             return True
@@ -1734,13 +1757,18 @@ class Server:
         if edge is None:
             return False
         was_outside = bool(edge.is_outside)
+        if was_outside:
+            # 只有真的从穿越态被拽回来才设冷静期: 常态下调用(误按逃生键)
+            # 不得产生副作用, 否则用户会莫名卡住下一次穿越。
+            # ★ 0.5.27: 冷静期**必须**在 edge.reset()/ _release_control() 之前设好 ——
+            #   之前设得晚, 期间到来的位移能把 edge 又置回 is_outside, 冷静期
+            #   检查只对 not is_outside 生效 → 这次穿越直接绕过 ENTRY_LOCKOUT_S;
+            #   而且 _release_control() 若抛异常, 冷静期永远设不上。
+            self._entry_blocked_until = time.monotonic() + self.ENTRY_LOCKOUT_S
         edge.reset()
         self._pin_point = None
         self._release_control()
         if was_outside:
-            # 只有真的从穿越态被拽回来才设冷静期: 常态下调用(误按逃生键)
-            # 不得产生副作用, 否则用户会莫名卡住下一次穿越。
-            self._entry_blocked_until = time.monotonic() + self.ENTRY_LOCKOUT_S
             print(f"[server] {reason} -> 控制权已交回本机 "
                   f"(接下来 {self.ENTRY_LOCKOUT_S:.0f}s 内忽略越界, "
                   f"避免抢控制权抖动)", flush=True)
@@ -2244,6 +2272,9 @@ class Server:
                 inj.button(ev.code, bool(ev.flags & MB_DOWN))
             elif ev.type == EV_MOUSE_WHEEL:
                 inj.wheel(ev.b)
+            elif ev.type == EV_MOUSE_HWHEEL:
+                # ★ 0.5.27: 水平滚轮(副机蓝牙/倾斜滚轮鼠标)以前被静默丢弃
+                inj.wheel(ev.b, horizontal=True)
             elif ev.type == EV_KEY:
                 inj.key(ev.code, ev.a, bool(ev.flags & KEY_DOWN),
                         bool(ev.flags & KEY_EXTENDED))

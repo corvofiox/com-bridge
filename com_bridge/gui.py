@@ -688,6 +688,8 @@ class ComBridgeGui:
                     w.destroy()
                 except Exception:  # noqa: BLE001
                     pass
+            setattr(self, name, None)      # ★ 0.5.27: 销毁后置 None(否则日志窗口
+            #                                重建后 first_time=False, 不再回灌日志)
         try:
             self._build()
         except tk.TclError:
@@ -946,7 +948,7 @@ class ComBridgeGui:
                 #   收尾, 不要吓人的"启动失败: HostWaitCancelled"。
                 if isinstance(exc, HostWaitCancelled):
                     try:
-                        self._log_q.put_nowait("[gui] 已取消: 等待主电脑期间"
+                        self._put_log("[gui] 已取消: 等待主电脑期间"
                                               "被停止, 本次启动作废")
                     except queue.Full:
                         pass
@@ -968,7 +970,7 @@ class ComBridgeGui:
                 except BaseException:
                     pass
                 try:
-                    self._log_q.put_nowait("!! 启动失败: " + detail)
+                    self._put_log("!! 启动失败: " + detail)
                 except queue.Full:
                     pass
                 # 半启动的角色要收拾干净, 否则端口/COM 对象会残留
@@ -1047,7 +1049,7 @@ class ComBridgeGui:
                 self.root.after(700, self._focus_watch_tick)
         except Exception as exc:  # noqa: BLE001
             try:
-                self._log_q.put_nowait(f"[gui] 放弃焦点失败: {exc}")
+                self._put_log(f"[gui] 放弃焦点失败: {exc}")
             except queue.Full:
                 pass
 
@@ -1118,7 +1120,8 @@ class ComBridgeGui:
                 except Exception:  # noqa: BLE001
                     continue
             for win in (getattr(self, "_status_win", None),
-                        getattr(self, "_log_win", None)):
+                        getattr(self, "_log_win", None),
+                        getattr(self, "_xfer_win", None)):     # ★ 0.5.27: 浮窗也算
                 try:
                     tw = getattr(win, "win", None) if win is not None else None
                     if tw is None or not tw.winfo_exists():
@@ -1155,14 +1158,14 @@ class ComBridgeGui:
             self._focus_kicks = n
             if n == 1:
                 try:
-                    self._log_q.put_nowait(
+                    self._put_log(
                         "[gui] 程序窗口曾抢到前台 -> 已交还焦点"
                         "(窗口在前台时键盘钩子会失效)")
                 except queue.Full:
                     pass
             elif crossing and n % 10 == 0:
                 try:
-                    self._log_q.put_nowait(
+                    self._put_log(
                         "[gui] 穿越态下窗口在前台会泄漏副机键盘, "
                         "已再次交还焦点")
                 except queue.Full:
@@ -1508,7 +1511,7 @@ class ComBridgeGui:
             self._poll_body()
         except Exception as exc:  # noqa: BLE001
             try:
-                self._log_q.put_nowait(
+                self._put_log(
                     f"[gui] !! _poll 异常: {type(exc).__name__}: {exc}")
             except Exception:  # noqa: BLE001
                 pass
@@ -1654,6 +1657,10 @@ class ComBridgeGui:
     def _clear_pending(self) -> None:
         self._pending_kind = None
         self._pending_since = None
+        # ★ 0.5.27: 等待标志随 pending 一起复位 —— 以前只在看门狗 wait is None
+        #   的分支复位, 成功后 pending 先被清掉 → 标志永久为 True, 之后再等
+        #   主电脑时托盘再也不更新
+        self._tray_wait_set = False
 
     def _waiting_for_host(self) -> tuple[str, float, int] | None:
         """当前角色是否正在**等待主电脑就绪**(Agent.host_wait_state 的封装)。
@@ -1715,15 +1722,25 @@ class ComBridgeGui:
         kind = self._pending_kind
         self._clear_pending()
         self._set_state(f"{'启动' if kind == 'start' else '停止'}超时(>20s), 已复位")
-        self._log_q.put_nowait(
-            f"!! {kind} 超时: 后台线程可能已崩溃, 详见上方日志。"
-            f"若为启动失败, 请确认端口未被占用、声卡可用。"
-        )
+        # ★ 0.5.27: 用 _put_log(非阻塞, 满了就丢) —— _log_q.put_nowait 在队列满时
+        #   会抛 queue.Full, 后半段按钮复位代码就整段跳过了
+        try:
+            self._put_log(
+                f"!! {kind} 超时: 后台线程可能已崩溃, 详见上方日志。"
+                f"若为启动失败, 请确认端口未被占用、声卡可用。")
+        except Exception:  # noqa: BLE001
+            pass
         if kind == "start":
+            # ★ 0.5.27: 超时复位必须把 _pending_role 也清掉 —— 否则 _on_start
+            #   会以 _pending_role is not None 静默拦截, "启动"按钮点了没反应
+            self._pending_role = None
+            self._role_thread = None
             self._start_btn.set_enabled(True)
             self._stop_btn.set_enabled(False)
-            self._role_thread = None
         else:
+            # ★ 0.5.27: 同理清掉 _role(否则 _on_start 见 _role is not None 直接拦)
+            self._role = None
+            self._role_thread = None
             self._stop_thread = None
             self._start_btn.set_enabled(True)
             self._stop_btn.set_enabled(False)
@@ -1949,6 +1966,17 @@ class ComBridgeGui:
             for line in self._log_backlog:
                 self._log_win.append(line)
 
+    def _role_connected(self) -> bool:
+        """角色是否真的连上了对端(Server: 有 peer_addr; Agent: 时钟已同步)。"""
+        role = self._role
+        if role is None:
+            return False
+        if isinstance(role, Server):
+            return bool(role.peer_addr)
+        c = getattr(role, "_control", None)
+        return bool(c is not None and getattr(c, "clock", None)
+                    and c.clock.synced)
+
     def _sync_tray(self, running: bool) -> None:
         """托盘图标跟随服务状态(用户要求: 直观分辨是否已启动)。
 
@@ -1962,8 +1990,11 @@ class ComBridgeGui:
             role_txt = _ROLE_ZH.get(self._role_var.get(), "服务")
             if tray is not None:
                 if running and self._role is not None:
-                    tray.set_status(True, f"Com Bridge · {role_txt}运行中",
-                                    state="connected")
+                    # ★ 0.5.27: 用真实连接状态(不再一律 connected) —— 启动但
+                    #   副机没连/没对时应该黄点, 与主界面状态胶囊一致
+                    tray.set_status(
+                        True, f"Com Bridge · {role_txt}运行中",
+                        state="connected" if self._role_connected() else "waiting")
                 elif self._waiting_for_host() is not None:
                     # 正在等主电脑: 已启动但未连接 -> 黄点
                     tray.set_status(False, "Com Bridge · 等待主电脑…",

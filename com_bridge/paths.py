@@ -37,14 +37,26 @@ def legacy_dir() -> str:
 
 
 def _is_writable(d: str) -> bool:
+    """目录能建文件/删文件吗。
+
+    ★ 0.5.27: 用**唯一临时文件**(tempfile.mkstemp) —— 以前固定叫 .write_test,
+      两个线程/进程同时探测会互相删/抢: 删的时候 PermissionError 或
+      FileNotFoundError 被当成"不可写", 结果掉回 C 盘旧目录。
+    """
+    import tempfile
+    tmp = None
     try:
         os.makedirs(d, exist_ok=True)
-        p = os.path.join(d, ".write_test")
-        with open(p, "w", encoding="utf-8") as f:
-            f.write("")
-        os.remove(p)
+        fd, tmp = tempfile.mkstemp(prefix=".write_test_", dir=d)
+        os.close(fd)
+        os.remove(tmp)
         return True
     except OSError:
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
         return False
 
 

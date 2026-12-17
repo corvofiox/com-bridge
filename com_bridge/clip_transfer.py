@@ -107,8 +107,13 @@ def sanitize_name(raw: str) -> str:
     if stem.upper() in _RESERVED:
         s = "_" + s
     if len(s) > MAX_NAME_LEN:
-        keep = MAX_NAME_LEN - (len(ext) + 1 if dot else 0)
-        s = s[:max(1, keep)] + (("." + ext) if dot else "")
+        # ★ 0.5.27: 扩展名超长时旧公式 keep<=0 → 截完反而更长; 统一按
+        #   "主体截断 + 扩展名也截断" 保证最终 <= MAX_NAME_LEN
+        if dot and len(ext) < MAX_NAME_LEN - 8:
+            keep = MAX_NAME_LEN - (len(ext) + 1)
+            s = s[:max(1, keep)] + "." + ext
+        else:
+            s = s[:MAX_NAME_LEN]
     return s
 
 
@@ -167,8 +172,11 @@ def collect_sources(paths: list[str]) -> tuple[list[dict], int, list[str]]:
         base = name
         i = 2
         while name.lower() in seen:
-            stem, dot, ext = base.rpartition(".")
-            name = (f"{stem} ({i}).{ext}" if dot else f"{base} ({i})")
+            # ★ 0.5.27: 只对最后一段文件名加 " (i)", 不能把目录里的点当扩展名
+            dp, _, fn = base.rpartition("/")
+            stem, dot, ext = fn.rpartition(".")
+            newfn = f"{stem} ({i}).{ext}" if dot else f"{fn} ({i})"
+            name = f"{dp}/{newfn}" if dp else newfn
             i += 1
         seen.add(name.lower())
         entries.append({"name": name, "size": int(size), "src": src})
@@ -280,8 +288,9 @@ def _prune_batches(root: str, keep: int = KEEP_BATCHES) -> None:
 # 打开着, 独占打开会失败(ERROR_SHARING_VIOLATION=32); 打得到 = 已不再被占用。
 # 大文件(拷贝要几十秒)能稳定抓到占用; 小文件拷贝太快抓不到 → 过了 grace 就删。
 
-CLEANUP_GRACE_S = 15.0      # 没观察到占用时, 渲染后等多久才删(小文件兜底; 0.5.26: 放宽防跨盘复制/确认框时早删)
+CLEANUP_GRACE_S = 30.0      # 没观察到占用时, 渲染后等多久才删(小文件兜底; 同名确认框/跨盘复制)
 CLEANUP_POLL_S = 0.5        # 探测间隔
+CLEANUP_IDLE_POLLS = 3      # 连续多少次探测"不忙"才算真拷完(0.5.27: 防多文件拷贝间隙误判)
 CLEANUP_TIMEOUT_S = 3600.0  # 一直占用(超大文件)最多等多久, 超时不删
 
 _PENDING_LOCK = threading.Lock()
@@ -320,16 +329,27 @@ def _is_file_busy(path: str) -> bool:
     return ctypes.get_last_error() == _ERROR_SHARING_VIOLATION
 
 
-def _rmtree_batch(batch_dir: str) -> None:
-    """已从跟踪表摘掉的批次 → 删目录(纯文件操作)。"""
+def _rmtree_batch(batch_dir: str) -> bool:
+    """已从跟踪表摘掉的批次 → 删目录。返回是否真的删干净了。"""
     try:
-        shutil.rmtree(batch_dir, ignore_errors=True)
+        shutil.rmtree(batch_dir, ignore_errors=False)
+    except FileNotFoundError:
+        pass
     except OSError:
-        return
+        return False
     try:
         print(f"[clip] 已清理暂存 {batch_dir}", flush=True)
     except Exception:  # noqa: BLE001
         pass
+    return True
+
+
+def _retry_delete(batch_dir: str, tries: int = 20) -> None:
+    """rmtree 失败(文件仍被占用/权限) → 隔几秒重试, 直到删掉或放弃。"""
+    for _ in range(tries):
+        time.sleep(3.0)
+        if _rmtree_batch(batch_dir):
+            return
 
 
 def _delete_batch(batch_dir: str, force: bool = False) -> None:
@@ -348,25 +368,46 @@ def _delete_batch(batch_dir: str, force: bool = False) -> None:
                 ev.set()          # 通知拉取线程退出(它退出后会 force 删)
             return
         _PENDING.pop(batch_dir, None)
-    _rmtree_batch(batch_dir)
+    if not _rmtree_batch(batch_dir):
+        # ★ 0.5.27: 删不掉(被占用)时别把跟踪项丢了就不管 —— 稍后重试
+        threading.Thread(target=_retry_delete, args=(batch_dir,), daemon=True,
+                         name="ClipDelRetry").start()
 
 
 def _cleanup_after_copy(batch_dir: str, paths: list) -> None:
-    """等文件拷完(不再被占用)后删批次目录。"""
+    """等文件拷完(不再被占用)后删批次目录。
+
+    ★ 0.5.27: 必须**连续 CLEANUP_IDLE_POLLS 次**都不忙才算拷完 —— Explorer 逐个
+      文件拷时中间可能有间隙, 以前一次不忙就 break 会把还没拷的文件删掉。
+    """
     t0 = time.monotonic()
     saw_busy = False
+    idle = 0
     while time.monotonic() - t0 < CLEANUP_TIMEOUT_S:
         busy = any(_is_file_busy(p) for p in paths if os.path.exists(p))
         if busy:
             saw_busy = True
-        elif saw_busy:
-            break                       # 刚拷完
-        elif time.monotonic() - t0 > CLEANUP_GRACE_S:
-            break                       # 小文件太快没抓到占用 / 只是看了看
+            idle = 0
+        else:
+            idle += 1
+            if idle >= CLEANUP_IDLE_POLLS and (
+                    saw_busy or time.monotonic() - t0 > CLEANUP_GRACE_S):
+                break
         time.sleep(CLEANUP_POLL_S)
     else:
         return                          # 超时仍在占用 → 不删
     _delete_batch(batch_dir)
+
+
+def _on_files_marked(paths: list) -> None:
+    """0.5.27: 交数据成功时**同步**(在 wndproc 线程里)打 rendered 标记 ——
+    之后紧跟着的 cleared hook(异步线程)才不会看到 rendered=False 把正在拷的
+    批次删掉。"""
+    for batch_dir, st in _find_by_paths(paths):
+        with _PENDING_LOCK:
+            cur = _PENDING.get(batch_dir)
+            if cur is not None:
+                cur["rendered"] = True
 
 
 def _on_files_rendered(paths: list) -> None:
@@ -464,7 +505,7 @@ _RCLICK_MENU_WINDOW_S = 6.0
 #   取数据, 剪贴板也不在打开状态了。→ 只能先"短等", 等不到就放弃本次粘贴,
 #   拉完以后自己补发一次 Ctrl+V(见 _arm_autopaste/_maybe_auto_paste)。
 _RENDER_WAIT_MAX_S = 1.2
-_autopaste = {"hwnd": 0, "until": 0.0}
+_autopaste = {"batch": None, "hwnd": 0, "until": 0.0}
 _last_rclick = 0.0
 _last_lclick = 0.0
 _last_vpaste = 0.0
@@ -516,15 +557,31 @@ def note_injected_key(vk: int, down: bool) -> bool:
 
 
 def _try_swallow_paste(via: str) -> bool:
-    """有未拉好的 lazy 批次 → 吞下这次粘贴按键, 拉完后自动补发。"""
-    with _PENDING_LOCK:
-        pending = [bd for bd, st in _PENDING.items()
-                   if st.get("lazy") and not st.get("fetched")]
-    if not pending:
+    """有未拉好的 lazy 批次 → 吞下这次粘贴按键, 拉完后自动补发。
+
+    ★ 0.5.27: 只认**当前剪贴板上挂着的那一批**(按路径对号), 不再按插入顺序
+      挑第一个 —— 以前可能拉到上一批的旧清单; 已经拉失败(failed)的批次也
+      不再吞键(否则用户按 Ctrl+V 永远没反应)。
+    """
+    batch_dir = None
+    cur_paths = cb.pending_paths()
+    if cur_paths:
+        for bd, st in _find_by_paths(cur_paths):
+            if (st.get("lazy") and not st.get("fetched")
+                    and not st.get("failed")):
+                batch_dir = bd
+                break
+    if batch_dir is None:
+        with _PENDING_LOCK:
+            for bd, st in _PENDING.items():
+                if (st.get("lazy") and not st.get("fetched")
+                        and not st.get("failed")):
+                    batch_dir = bd
+                    break
+    if batch_dir is None:
         return False
-    batch_dir = pending[0]
     _mark_paste()
-    _arm_autopaste()
+    _arm_autopaste(batch_dir)
     _start_pull_async(batch_dir)
     try:
         print(f"[clip] 收到 {via}(数据未就绪) → 先吞下, 拉完自动补发", flush=True)
@@ -533,22 +590,33 @@ def _try_swallow_paste(via: str) -> bool:
     return True
 
 
-def _arm_autopaste() -> None:
+def _arm_autopaste(batch_dir: str | None = None) -> None:
     """记下"用户已经粘贴了, 但数据还没好": 拉完后自动补发一次 Ctrl+V。"""
     try:
         import ctypes
         hwnd = int(ctypes.windll.user32.GetForegroundWindow() or 0)
     except Exception:  # noqa: BLE001
         hwnd = 0
+    _autopaste["batch"] = batch_dir
     _autopaste["hwnd"] = hwnd
     _autopaste["until"] = time.monotonic() + 3600.0
 
 
-def _maybe_auto_paste() -> None:
+def _disarm_autopaste(batch_dir: str | None = None) -> None:
+    """撤销挂起的自动补发(拉取失败/取消 → 别再乱补按 Ctrl+V)。"""
+    if batch_dir is not None and _autopaste.get("batch") not in (None, batch_dir):
+        return
+    _autopaste["until"] = 0.0
+    _autopaste["batch"] = None
+
+
+def _maybe_auto_paste(batch_dir: str | None = None) -> None:
     """拉取完成后: 之前有过粘贴手势 → 前台窗口没变就补发一次 Ctrl+V。"""
     if _autopaste["until"] <= 0.0:
         return
-    _autopaste["until"] = 0.0
+    if batch_dir is not None and _autopaste.get("batch") not in (None, batch_dir):
+        return                              # ★ 0.5.27: 挂着的是别的批次
+    _disarm_autopaste()
     try:
         import ctypes
         fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
@@ -637,7 +705,12 @@ def _is_paste_gesture() -> bool:
             (now - _last_vpaste) <= _VPASTE_WINDOW_S:
         return True
     if (now - _last_rclick) <= _RCLICK_MENU_WINDOW_S:
-        if lb or (now - _last_lclick) <= _LCLICK_PASTE_WINDOW_S:
+        # ★ 0.5.27: 左键必须在右键**之后**(先点左键再右键开会话菜单的那次读不算;
+        #   Windows monotonic 粒度粗, 同一 tick 内先右键再左键会相等 → 用 >=)
+        if _last_lclick >= _last_rclick and \
+                (now - _last_lclick) <= _LCLICK_PASTE_WINDOW_S:
+            return True
+        if lb and _last_lclick >= _last_rclick:
             return True
     return False
 
@@ -681,9 +754,9 @@ def _prog_start(name: str, total: int) -> int:
     """开一次新的进度(返回 token)。旧拉取线程的 update/end 凭 token 丢弃 ——
     0.5.21: 两个拉取可能前后脚(旧批被取消、新批开始), 不能互相覆盖进度。"""
     global _prog_seq
-    _prog_seq += 1
-    tok = _prog_seq
     with _PROGRESS_LOCK:
+        _prog_seq += 1               # ★ 0.5.27: 自增与更新在同一把锁内
+        tok = _prog_seq
         _PROGRESS.update(active=True, name=name, done=0, total=int(total),
                          speed=0.0, state="pulling", error="",
                          ts=time.time(), token=tok)
@@ -762,7 +835,7 @@ def _on_files_prepare(paths: list) -> bool:
                 # ★ 0.5.26: 还在拉 → 别让 Explorer 干等(它等不了这么久,
                 #   等久了回来 SetClipboardData 会失败) → 本次放弃, 拉完补发
                 #   一次 Ctrl+V 自动粘贴。
-                _arm_autopaste()
+                _arm_autopaste(batch_dir)
                 try:
                     print("[clip] 拉取较慢 → 本次粘贴先放弃, 拉完自动补发 Ctrl+V",
                           flush=True)
@@ -784,6 +857,7 @@ def _start_pull_async(batch_dir: str) -> None:
         if st is None or st.get("pulling") or st.get("fetched"):
             return
         st["pulling"] = True
+        st["failed"] = False
         st.setdefault("cancel_ev", threading.Event()).clear()
         st["cancel"] = False
     threading.Thread(target=_pull_worker, args=(batch_dir,),
@@ -808,8 +882,13 @@ def _pull_worker(batch_dir: str) -> None:
             cur["pulling"] = False
             if ok and not cancelled:
                 cur["fetched"] = True
+                cur["failed"] = False
+            elif not cancelled:
+                cur["failed"] = True      # ★ 0.5.27: 失败态 → 不再吞键/补发
     if ok and not cancelled:
-        _maybe_auto_paste()          # ★ 0.5.26: 有挂起的粘贴手势 → 补发 Ctrl+V
+        _maybe_auto_paste(batch_dir)  # ★ 0.5.26: 有挂起的粘贴手势 → 补发 Ctrl+V
+    elif not cancelled:
+        _disarm_autopaste(batch_dir)
     if cancelled:
         # 旧批被新清单顶掉了 → 现在文件句柄已关, 可以删干净。
         # ★ 0.5.23: 不能无条件 force 删 —— 若这一批刚好又被开始时拉取
@@ -907,6 +986,9 @@ def pull_files(host: str, port: int, fid: str, manifest: list,
                 if not dest:
                     err = f"非法路径 {manifest[idx].get('name')!r}"
                     break
+                if cur_fh is not None:
+                    err = "文件帧重叠(缺少 FILE_END)"
+                    break
                 os.makedirs(os.path.dirname(dest) or batch_dir,
                             exist_ok=True)
                 cur_fh = open(dest, "wb")
@@ -984,7 +1066,7 @@ def pull_files(host: str, port: int, fid: str, manifest: list,
 
 
 cb.set_files_hooks(rendered=_on_files_rendered, cleared=_on_files_cleared,
-                   prepare=_on_files_prepare)
+                   prepare=_on_files_prepare, mark=_on_files_marked)
 
 
 # --- 接收 -------------------------------------------------------------
@@ -1034,7 +1116,7 @@ class ClipInbox(_BoundThread):
             _prune_batches(self.recv_root)
         except OSError:
             pass
-        while not self._stop.is_set():
+        while not self._stop_ev.is_set():     # ★ 0.5.27: 基类属性已改名(不遮 Thread._stop)
             try:
                 conn, _addr = s.accept()
             except (socket.timeout, TimeoutError):
@@ -1055,6 +1137,7 @@ class ClipInbox(_BoundThread):
 
     def _handle(self, conn: socket.socket) -> None:
         conn.settimeout(IO_TIMEOUT_S)
+        self.last_error = None          # ★ 0.5.27: 成功接收别留着上一轮的旧错误
         clip = bytearray()
         clip_total: int | None = None
         manifest: list[dict] = []
@@ -1148,6 +1231,10 @@ class ClipInbox(_BoundThread):
                     if cur_fh is None:
                         self.last_error = "文件数据先于头部"
                         break
+                    # ★ 0.5.27: 与 pull_files 同口径 —— 声明长度之外的数据拒收
+                    if cur_left <= 0 or len(payload) > cur_left:
+                        self.last_error = "文件数据超出声明长度"
+                        break
                     cur_fh.write(payload)
                     cur_left -= len(payload)
                     total_written += len(payload)
@@ -1182,6 +1269,23 @@ class ClipInbox(_BoundThread):
                 elif manifest:
                     # ★ 0.5.16「粘贴才传」: 只来了清单 —— 把"将来会落地"的路径
                     #   挂上剪贴板(延迟渲染); 文件等用户粘贴时才去对端拉。
+                    # ★ 0.5.27: 清单也要卡上限(否则粘贴时才失败, 或路径数超过
+                    #   pack_paths 的 0xFFFF 上限造成 _PENDING 路径集合永远失配)
+                    _mtotal = sum(int(e.get("size", 0) or 0) for e in manifest)
+                    if len(manifest) > MAX_FILES:
+                        self.stats["rejected"] += 1
+                        self.last_error = f"文件数过多({len(manifest)})"
+                        ok = False
+                        send_frame(conn, K_ACK,
+                                   b"\x00" + self.last_error.encode("utf-8"))
+                        return
+                    if _mtotal > MAX_FILE_BYTES:
+                        self.stats["rejected"] += 1
+                        self.last_error = f"文件总量过大({_mtotal} 字节)"
+                        ok = False
+                        send_frame(conn, K_ACK,
+                                   b"\x00" + self.last_error.encode("utf-8"))
+                        return
                     paths = []
                     for e in manifest:
                         rel = sanitize_relpath(e.get("name", ""))
@@ -1408,7 +1512,7 @@ class ClipOutbox:
         while not self._stop.is_set():
             self._wake.wait(0.5)
             self._wake.clear()
-            while True:
+            while not self._stop.is_set():
                 with self._lock:
                     if not self._q:
                         break
@@ -1477,7 +1581,12 @@ def open_shared_read(path: str):
         if not h or int(h) == int(invalid):
             return open(path, "rb")
         # open_osfhandle 接管句柄所有权: 关文件对象即关句柄, 不要重复 CloseHandle
-        fd = msvcrt.open_osfhandle(int(h), os.O_RDONLY | os.O_BINARY)
+        try:
+            fd = msvcrt.open_osfhandle(int(h), os.O_RDONLY | os.O_BINARY)
+        except OSError:
+            # ★ 0.5.27: 接管失败 → 自己 CloseHandle, 别漏句柄
+            k32.CloseHandle(h)
+            return open(path, "rb")
         return io.open(fd, "rb", closefd=True)
     except Exception:  # noqa: BLE001
         return open(path, "rb")

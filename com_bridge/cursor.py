@@ -58,7 +58,7 @@ SWP_NOACTIVATE = 0x0010
 SWP_SHOWWINDOW = 0x0040
 SWP_HIDEWINDOW = 0x0080
 WM_MOUSEMOVE = 0x0200
-WM_CAPTURECHANGED = 0x031D   # 捕获被别的窗口抢走(用户拖拽应用等)
+WM_CAPTURECHANGED = 0x0215   # ★ 0.5.27: 原写 0x031D(错值, 永远收不到), 正确 0x0215
 WM_TIMER = 0x0113
 WM_APP = 0x8000
 MSG_HIDE = WM_APP + 1        # 显示 hider 窗口(= 隐藏光标)
@@ -199,7 +199,26 @@ def rect_covers(win, desk) -> bool:
 
 
 
-def _set_cursor_visibility(visible: bool, attempts: int = 10) -> int:
+def _cursor_showing() -> bool | None:
+    """系统当前是否显示光标(GetCursorInfo 的 CURSOR_SHOWING); 查不到 → None。"""
+    try:
+        class _CI(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.DWORD),
+                        ("flags", wintypes.DWORD),
+                        ("hCursor", wintypes.HANDLE),
+                        ("ptScreenPos", wintypes.POINT)]
+        ci = _CI()
+        ci.cbSize = ctypes.sizeof(_CI)
+        user32.GetCursorInfo.argtypes = [ctypes.c_void_p]
+        user32.GetCursorInfo.restype = wintypes.BOOL
+        if not user32.GetCursorInfo(ctypes.byref(ci)):
+            return None
+        return bool(ci.flags & 0x00000001)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _set_cursor_visibility(visible: bool, attempts: int = 64) -> int:
     """循环调用 ShowCursor 直到计数器到达目标状态, 返回**最后的计数值**。
 
     照搬 Deskflow 的 setCursorVisibility: Windows 维护内部计数器,
@@ -329,7 +348,11 @@ class CursorHider:
         wc.lpszClassName = self._class_name
         atom = user32.RegisterClassW(ctypes.byref(wc))
         if not atom:
+            # ★ 0.5.27: 失败路径也要还资源(以前 early return → 漏 CreateCursor 句柄)
             self._ready.set()
+            if self._cursor:
+                user32.DestroyCursor(self._cursor)
+                self._cursor = None
             return
 
         # 1x1 创建, hide() 时再定位/放大(照搬 Deskflow 的做法)
@@ -340,6 +363,12 @@ class CursorHider:
         )
         self._ready.set()
         if not self._hwnd:
+            if self._cursor:
+                user32.DestroyCursor(self._cursor)
+                self._cursor = None
+            user32.UnregisterClassW.argtypes = [ctypes.c_wchar_p,
+                                                ctypes.c_void_p]
+            user32.UnregisterClassW(self._class_name, hinst)
             return
 
         msg = wintypes.MSG()
@@ -436,7 +465,10 @@ class CursorHider:
                 need_recover = True
             if need_recover:
                 # 重新提交光标可见性(前台/捕获变化会让系统重新评估光标)
-                _set_cursor_visibility(False)
+                # ★ 0.5.27: 已隐藏(counter<0)时不再重复 ShowCursor(FALSE) ——
+                #   否则计数器越压越负, _do_show 的 ShowCursor(TRUE) 拉不回来
+                if _cursor_showing() is not False:
+                    self._counter_after_hide = _set_cursor_visibility(False)
                 if self._hide_mono:
                     self._hide_mono = time.monotonic()
             else:
@@ -454,7 +486,8 @@ class CursorHider:
                 if self._cursor_guard_visible():
                     self._guard_represses = \
                         getattr(self, "_guard_represses", 0) + 1
-                    _set_cursor_visibility(False)
+                    if _cursor_showing() is not False:
+                        self._counter_after_hide = _set_cursor_visibility(False)
             return 0
         if msg == WM_CAPTURECHANGED and self._shown:
             # 捕获被抢走(用户点击拖拽了别的应用): 不重新捕获的话,
@@ -710,12 +743,14 @@ class CursorHider:
         #
         #   这样也不用再依赖"抖动注入来提交计数器"那条脆弱链路 ——
         #   前台窗口的光标状态会被内核直接提交。
-        self._stolen_foreground = user32.GetForegroundWindow()
         # ★★ 抢前台的刹车(见 __init__): 前台若是**别的进程的全屏窗口**,
         #   这里就不抢。代价是这一轮光标隐藏不了(SetCapture 需要前台),
         #   但换来"不会把全屏程序/远程桌面打断成黑屏" —— 后者是灾难性的,
         #   前者只是体验降级, 而且 Ctrl+Alt+Esc 随时能收回控制权。
         if self._steal_disabled(self._hwnd):
+            # ★ 0.5.27: 这一路没抢前台, 就不该记 "stolen_foreground" ——
+            #   以前在判刹车之前记了, show() 时会把那个旧窗口强行抢回前台。
+            self._stolen_foreground = None
             # 拿不到前台 -> SetCapture 必然失败(MSDN: 只有前台窗口能捕获),
             # 所以这里连试都不试, 也不去压光标可见性: 本轮以"光标可见"运行,
             # 只保证 hider 窗口存在且已置顶, 其余交给上层。
@@ -729,6 +764,7 @@ class CursorHider:
             return
         # 诊断: 完整隐藏流程执行次数(幂等提前返回的那条路不计入)
         self._hide_exec = getattr(self, "_hide_exec", 0) + 1
+        self._stolen_foreground = user32.GetForegroundWindow()
         user32.EnableWindow(self._hwnd, TRUE)
         user32.SetActiveWindow(self._hwnd)
         # 用 AttachThreadInput 强制抢前台(照搬 MSWindowsDesks.cpp :617-622)
