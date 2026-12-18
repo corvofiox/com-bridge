@@ -125,9 +125,11 @@ def check(current: str = __version__, force: bool = False,
             "cached": True,
         }
     info = fetch_latest()
+    # ★ 0.5.32: 查失败(离线/限流/代理拦截)要**保留**上次成功查到的版本 —— 以前一律
+    #   写空串, 把"发现新版本"的缓存抹掉并锁 6 小时
     config.update(update_checked_at=now,
-                  update_latest=(info or {}).get("version", ""),
-                  update_url=(info or {}).get("url", ""))
+                  update_latest=(info or {}).get("version", cached_ver),
+                  update_url=(info or {}).get("url", cached_url))
     if not info:
         return None
     return {

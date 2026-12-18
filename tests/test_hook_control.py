@@ -159,8 +159,8 @@ class TestServerOwnershipWiring:
         assert "_release_control()" in inspect.getsource(Server._force_release), \
             "统一出口内必须真正交还控制权"
 
-        # stop()
-        src3 = inspect.getsource(Server.stop)
+        # stop() —— ★ 0.5.32 起 stop() 用锁包 _stop_teardown(串行/幂等), teardown 在后者
+        src3 = inspect.getsource(Server.stop) + inspect.getsource(Server._stop_teardown)
         assert "set_relay(False)" in src3, "stop() 必须先关 relay"
 
     def test_acquire_control_called_on_entry(self):

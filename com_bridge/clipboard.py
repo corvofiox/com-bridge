@@ -272,11 +272,12 @@ def sample() -> dict | None:
             raw = _read_global(user32.GetClipboardData(hf))
             if raw:
                 try:
-                    s = raw.decode("utf-8", errors="ignore")
-                    s = s.split("\x00", 1)[0]
-                    s = s.replace("\r\n", "\n").replace("\r", "\n")
-                    if s and len(s.encode("utf-8")) <= MAX_TEXT:
-                        out[FMT_HTML] = s.encode("utf-8")
+                    # ★ 0.5.32: CF_HTML 头里 StartHTML/EndHTML 等都是**字节偏移** ——
+                    #   以前把它归一成 LF, 写回时再展开 CRLF → 偏移全错位, Word/Teams
+                    #   按偏移取片段粘出乱码。HTML 原字节透传, 不做换行归一
+                    b = raw.split(b"\x00", 1)[0]
+                    if b and len(b) <= MAX_TEXT:
+                        out[FMT_HTML] = b
                 except Exception:  # noqa: BLE001
                     pass
         # 图片: 优先注册格式 "PNG"(小一个数量级, 且不少程序只提供它),
@@ -487,6 +488,7 @@ def unpack_file_manifest(raw: bytes) -> dict:
 # --- 写入 -------------------------------------------------------------
 
 def apply(payload: dict[str, bytes], timeout_s: float = 0.0) -> bool:
+    global _apply_seq
     """把收到的内容写进本机剪贴板。返回是否成功。
 
     ★ 事务顺序(必须): Open -> Empty -> SetClipboardData * n -> Close。
@@ -530,11 +532,10 @@ def apply(payload: dict[str, bytes], timeout_s: float = 0.0) -> bool:
         hf = _html_format()
         if html and hf:
             try:
-                s = html.decode("utf-8", errors="ignore")
-                s = s.replace("\r\n", "\n").replace("\r", "\n")
-                if len(s.encode("utf-8", errors="ignore")) <= MAX_TEXT:
-                    data = (s.replace("\n", "\r\n") + "\x00").encode("utf-8")
-                    if _set_clip_fmt(hf, _alloc_global(data)):
+                # ★ 0.5.32: 原字节写回(见 sample 处注释: 归一/展开会破坏 CF_HTML 偏移)
+                b = html.split(b"\x00", 1)[0]
+                if len(b) <= MAX_TEXT:
+                    if _set_clip_fmt(hf, _alloc_global(b + b"\x00")):
                         wrote = True
             except Exception:  # noqa: BLE001
                 pass
@@ -583,6 +584,12 @@ def apply(payload: dict[str, bytes], timeout_s: float = 0.0) -> bool:
                 _set_clip_fmt(of, _alloc_global(b"\x01"))
         ok = wrote and not files_failed
     finally:
+        # ★ 0.5.32: 还在持有剪贴板时抓序列号(本次写入产生的那个), 释放后读可能已
+        #   被用户的同时复制推进 → note_self_write 会把用户的复制跳过
+        try:
+            _apply_seq = int(user32.GetClipboardSequenceNumber())
+        except Exception:  # noqa: BLE001
+            _apply_seq = None
         _close_clipboard()
     return ok
 
@@ -714,9 +721,25 @@ def set_files_hooks(rendered=None, cleared=None, prepare=None, mark=None) -> Non
     _render_hooks["mark"] = mark
 
 
+# ★ 0.5.32: apply() 在持有剪贴板期间(CloseClipboard 之前)记下的序列号 ——
+# 释放后再读会拿到"用户同时复制的新内容"的 seq → 那份用户复制被当成自己写的跳过
+_apply_seq: int | None = None
+
+
+def last_apply_seq() -> int | None:
+    """取走最近一次 apply() 写盘时捕获的剪贴板序列号(取后清空)。"""
+    global _apply_seq
+    v = _apply_seq
+    _apply_seq = None
+    return v
+
+
 def pending_paths() -> list | None:
     """当前延迟渲染挂着的路径列表(没挂着 → None)。"""
-    return list(_render_pending) if _render_pending else None
+    # ★ 0.5.32: 取局部引用 —— wndproc 线程可在两次读之间把 _render_pending 置 None
+    #   → list(None) TypeError 打死 _maybe_auto_paste 所在线程
+    p = _render_pending
+    return list(p) if p else None
 
 
 def _fire_render_hook(name, *args) -> None:

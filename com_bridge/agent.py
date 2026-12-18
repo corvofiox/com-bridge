@@ -1109,8 +1109,9 @@ class Agent:
                 self._release_stuck_inputs("控制通道重连")
                 print(f"[agent] 控制通道已重连 {host}, 对时完成", flush=True)
                 backoff = 2.0
-            except (ConnectionError, OSError) as exc:
-                print(f"[agent] 重连异常: {exc}", flush=True)
+            except Exception as exc:  # noqa: BLE001  ★ 0.5.32: 不能只捕 OSError ——
+                # 其它异常(assert/AttributeError 等)会直接杀掉重连线程(永不重连)
+                print(f"[agent] 重连异常: {type(exc).__name__}: {exc}", flush=True)
                 # ★ 0.5.27: 半握手失败时新建的 ctrl 也要关(以前只关旧的
                 #   self._control —— 新连上的 socket 漏掉)
                 for _c in (ctrl, self._control):
@@ -1211,7 +1212,9 @@ class Agent:
                                  (MODFLAG_ALT, VK_MENU),
                                  (MODFLAG_WIN, VK_LWIN)):
                     if mask & flag:
-                        if not (user32.GetKeyState(vk) & 0x8000):
+                        # ★ 0.5.32: GetKeyState 读的是本线程消息队列(InputReceiver 无泵
+                        #   消息) → 恒 0; 与 server 一致改 GetAsyncKeyState
+                        if not (user32.GetAsyncKeyState(vk) & 0x8000):
                             # ★ 0.5.31: 注入 + 记录必须在同一把锁内 —— 否则
                             #   _release_stuck_inputs 可能插在注入与记录之间, 之后又把
                             #   down 记进表 → 修饰键再次卡住
@@ -1306,6 +1309,7 @@ class Agent:
                             self._returned_mono = time.monotonic()
                             self._host_has_control = True
                             self._release_held_mouse_buttons("离开回传边")
+                            self._release_snapshot_mods("离开回传边")
                             print("[agent] 光标离开回传边 -> 交回主电脑控制权",
                                   flush=True)
                             # ★ 控制权回到主机: 隐藏本机光标
@@ -1334,14 +1338,18 @@ class Agent:
                 self._soft_edge(ev.a, ev.b)
             elif ev.type == EV_MOUSE_BUTTON:
                 down = bool(ev.flags & MB_DOWN)
-                inj.button(ev.code, down)
                 # 按键卡死防护: 记录按住的鼠标键 / 释放时移除
+                # ★ 0.5.32: 注入 + 记账同一把锁(同 EV_MOUSE_MODS) —— 以前分开做,
+                #   _release_stuck_inputs 插在中间 → 释放完后又被注入 down 并记录, 卡键
                 if ev.code in (1, 2, 3, 4, 5):
                     with self._down_guard_lock:
                         if down:
                             self._down_buttons[ev.code] = time.monotonic()
                         else:
                             self._down_buttons.pop(ev.code, None)
+                        inj.button(ev.code, down)
+                else:
+                    inj.button(ev.code, down)
             elif ev.type == EV_MOUSE_WHEEL:
                 inj.wheel(ev.b)
             elif ev.type == EV_MOUSE_HWHEEL:
@@ -1349,15 +1357,16 @@ class Agent:
                 inj.wheel(ev.b, horizontal=True)
             elif ev.type == EV_KEY:
                 down = bool(ev.flags & KEY_DOWN)
-                inj.key(ev.code, ev.a, down,
-                        bool(ev.flags & KEY_EXTENDED))
                 # 按键卡死防护: 记录按住的键 / 释放时移除
+                # ★ 0.5.32: 注入 + 记账同一把锁(见上 EV_MOUSE_BUTTON 注释)
                 with self._down_guard_lock:
                     k = (ev.code, bool(ev.flags & KEY_EXTENDED))
                     if down:
                         self._down_keys[k] = time.monotonic()
                     else:
                         self._down_keys.pop(k, None)
+                    inj.key(ev.code, ev.a, down,
+                            bool(ev.flags & KEY_EXTENDED))
             self.stats["events_injected"] += 1
         except OSError:
             pass
@@ -1424,6 +1433,24 @@ class Agent:
             pass
         print(f"[agent] 交还控制权, 释放残留鼠标键 ({reason}): {buttons}",
               flush=True)
+
+    def _release_snapshot_mods(self, reason: str) -> None:
+        """★ 0.5.32: 交还控制权时松开快照按下的修饰键 —— 在主机按住 Shift 跨入后再
+        回主机松开, 此时 relay 已关、物理 key-up 不再转发, 副机的 Shift/Ctrl 会卡住
+        直到下一次快照/重连。"""
+        with self._down_guard_lock:
+            mods = sorted(self._snapshot_mods)
+            self._snapshot_mods.clear()
+            for vk in mods:
+                self._down_keys.pop((vk, False), None)
+        if not mods:
+            return
+        try:
+            for vk in mods:
+                InputInjector.key(vk, 0, False)
+        except OSError:
+            pass
+        print(f"[agent] 交还控制权, 释放快照修饰键 ({reason}): {mods}", flush=True)
 
     def _diag_near(self) -> bool:
         """光标是否在回传边附近(诊断只在附近才记录, 避免刷爆日志)。"""
@@ -1794,6 +1821,7 @@ class Agent:
             #   本地指针漂移仍会驱动主机光标(正是 1641 行注释描述的"对拉")
             self._host_has_control = True
             self._release_held_mouse_buttons("本地拖回")
+            self._release_snapshot_mods("本地拖回")
             print("[agent] 光标拖回主电脑 -> 回传输入", flush=True)
         # 主电脑的光标已被它自己的钩子冻住(不再随物理鼠标移动), 收到这里的
         # 相对移动后会自然往屏内推; 在本机做绝对定位既无必要也会干扰本机
@@ -1947,64 +1975,62 @@ class Agent:
             print(f"[agent] 取消静音失败: {exc}", flush=True)
 
     def stop(self) -> None:
-        # ★ 0.5.31: 并发 stop(GUI stopper 线程 + start() 里的 _abort_if_stopped)
-        #   会让后到者读到已被置 None 的属性抛 AttributeError, 停止流程半途而废
+        # ★ 0.5.32: 不能"一次性 done 就直接 return" —— _abort_if_stopped() 只在
+        #   _stop 已置位时才调 self.stop(), 那样清理成了死代码(start() 后段新建的
+        #   端口/hider/静音全泄漏)。改为: 锁串行化, 每次调用都跑完整的幂等 teardown
         with self._stop_once_lock:
-            if self._stop_done:
-                return
-            self._stop_done = True
-        self._stop.set()
-        self._lat_stop.set()
-        # ★ 0.5.30: 先停输入接收再 join/释放残留键 —— 否则 join(最多 2s/线程)期间
-        #   InputReceiver 仍在注入主机转发来的事件, 且滞后交付的 down 会出现在
-        #   _release_stuck_inputs 之后 → 退出后副机按键卡住
-        if self._input_rx is not None:
-            try:
-                self._input_rx.stop()
-                self._input_rx.join(timeout=1.0)   # ★ 0.5.31: 等它线程真退出(见下)
-            except Exception:  # noqa: BLE001
-                pass
-        disable_high_res_timer()
-        for t in self._threads:
-            t.join(timeout=2.0)
-        if self._return_listener_obj is not None:
-            # ★ 幂等: 取消一次"还在等主电脑"的启动时, GUI 会先 stop() 一次,
-            #   而 start() 的异常清理再 stop() 一次 —— 重复 stop 不能抛。
-            try:
-                self._return_listener_obj.stop()
-            except Exception:  # noqa: BLE001
-                pass
-            self._return_listener_obj = None
-        # ★ 退出前释放残留按键: 进程一退, 副机上再没有人为这些键发 up。
-        self._release_stuck_inputs("退出")
-        # ★ 必须在销毁 hider 窗口之前恢复光标(停止时若光标仍隐藏,
-        #   用户会面对一个没有光标的桌面)
-        if self._hider is not None:
-            self._hider.show()
-            self._hider.stop()
-            self._hider = None
-        # 剪贴板资源先停监听器(否则它还在读剪贴板), 再关收发
-        if self._clip_sync is not None:
-            try:
-                self._clip_sync.stop()
-            except Exception:  # noqa: BLE001
-                pass
-            self._clip_sync = None
-        for obj in (self._input_rx, self._audio_tx, self._control,
-                    self._input_tx, self._clip_rx, self._clip_tx):
-            if obj is not None:
-                obj.stop() if hasattr(obj, "stop") else obj.close()
-        self._clip_rx = None
-        self._clip_tx = None
-        if self._cap is not None:
-            self._cap.stop()
-        if getattr(self, "_muted", False):
-            # ★ 0.5.27: 只在真静过音时恢复 —— 以前只要 mute_local 配置为真就
-            #   无条件 unmute, 启动等待期间取消会把用户自己手动的静音解掉
-            self.unmute_local()
-        print(
-            f"[agent] 停止: sent={self.stats['frames_sent']} 帧 "
-            f"{self.stats['bytes_sent']} 字节, injected={self.stats['events_injected']} "
-            f"事件, 回传={self.stats.get('events_returned', 0)} 事件",
-            flush=True,
-        )
+            self._stop.set()
+            self._lat_stop.set()
+            # ★ 0.5.30: 先停输入接收再 join/释放残留键 —— 否则 join(最多 2s/线程)期间
+            #   InputReceiver 仍在注入主机转发来的事件, 且滞后交付的 down 会出现在
+            #   _release_stuck_inputs 之后 → 退出后副机按键卡住
+            if self._input_rx is not None:
+                try:
+                    self._input_rx.stop()
+                    self._input_rx.join(timeout=1.0)   # ★ 0.5.31: 等它线程真退出(见下)
+                except Exception:  # noqa: BLE001
+                    pass
+            disable_high_res_timer()
+            for t in self._threads:
+                t.join(timeout=2.0)
+            if self._return_listener_obj is not None:
+                # ★ 幂等: 取消一次"还在等主电脑"的启动时, GUI 会先 stop() 一次,
+                #   而 start() 的异常清理再 stop() 一次 —— 重复 stop 不能抛。
+                try:
+                    self._return_listener_obj.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._return_listener_obj = None
+            # ★ 退出前释放残留按键: 进程一退, 副机上再没有人为这些键发 up。
+            self._release_stuck_inputs("退出")
+            # ★ 必须在销毁 hider 窗口之前恢复光标(停止时若光标仍隐藏,
+            #   用户会面对一个没有光标的桌面)
+            if self._hider is not None:
+                self._hider.show()
+                self._hider.stop()
+                self._hider = None
+            # 剪贴板资源先停监听器(否则它还在读剪贴板), 再关收发
+            if self._clip_sync is not None:
+                try:
+                    self._clip_sync.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._clip_sync = None
+            for obj in (self._input_rx, self._audio_tx, self._control,
+                        self._input_tx, self._clip_rx, self._clip_tx):
+                if obj is not None:
+                    obj.stop() if hasattr(obj, "stop") else obj.close()
+            self._clip_rx = None
+            self._clip_tx = None
+            if self._cap is not None:
+                self._cap.stop()
+            if getattr(self, "_muted", False):
+                # ★ 0.5.27: 只在真静过音时恢复 —— 以前只要 mute_local 配置为真就
+                #   无条件 unmute, 启动等待期间取消会把用户自己手动的静音解掉
+                self.unmute_local()
+            print(
+                f"[agent] 停止: sent={self.stats['frames_sent']} 帧 "
+                f"{self.stats['bytes_sent']} 字节, injected={self.stats['events_injected']} "
+                f"事件, 回传={self.stats.get('events_returned', 0)} 事件",
+                flush=True,
+            )

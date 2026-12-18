@@ -728,12 +728,6 @@ class CursorHider:
         #   代价: 全屏窗的客户区坐标恒非零, 于是"注入 vs 物理"不能再用
         #   客户区坐标区分, 只能用**注入时间戳**判据 —— 那本来就是主判据
         #   (见 _proc 的长注释), 所以这个代价是零。
-        from .input import virtual_desktop
-        d = virtual_desktop()
-        user32.SetWindowPos(self._hwnd, HWND_TOP, d.left, d.top,
-                            d.width, d.height,
-                            SWP_NOACTIVATE | SWP_SHOWWINDOW)
-
         # --- 激活 + 抢前台(这是光标隐藏能生效的**必要条件**) ---
         #
         # ★★★ 2026-10-19 第二次纠正(用户: "光标没消失...并非一定在这个
@@ -778,7 +772,10 @@ class CursorHider:
             self._stolen_foreground = None
             # 拿不到前台 -> SetCapture 必然失败(MSDN: 只有前台窗口能捕获),
             # 所以这里连试都不试, 也不去压光标可见性: 本轮以"光标可见"运行,
-            # 只保证 hider 窗口存在且已置顶, 其余交给上层。
+            # 其余交给上层。
+            # ★ 0.5.32: 刹车判定移到 SetWindowPos(SWP_SHOWWINDOW)**之前** —— 0.5.31
+            #   删掉 _shown=True/timer 后, 先显示的全屏透明 hider 窗口再也没人收回去
+            #   (SHOW 在刹车之前执行把窗口留在了 Z 序顶部)
             self._captured = False
             # ★ 0.5.31: 跳过分支**不调** ShowCursor(TRUE)(每轮净 +1 漂移抵消之后隐藏)、
             #   **不置** _shown=True(否则本轮后续 hide() 直接早退, hidden 谎报 True,
@@ -791,6 +788,12 @@ class CursorHider:
             self._physical_streak = 0
             self._shown = False
             return
+        # ★ 0.5.32: 真正要隐藏时才把全屏透明 hider 窗口显示出来(见上: 刹车分支不显示)
+        from .input import virtual_desktop
+        d = virtual_desktop()
+        user32.SetWindowPos(self._hwnd, HWND_TOP, d.left, d.top,
+                            d.width, d.height,
+                            SWP_NOACTIVATE | SWP_SHOWWINDOW)
         # 诊断: 完整隐藏流程执行次数(幂等提前返回的那条路不计入)
         self._hide_exec = getattr(self, "_hide_exec", 0) + 1
         self._stolen_foreground = user32.GetForegroundWindow()

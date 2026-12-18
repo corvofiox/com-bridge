@@ -72,7 +72,21 @@ class ClipboardSync:
     def note_self_write(self) -> None:
         """自己刚写过剪贴板: 不要把它当成"用户复制"。"""
         self._self_write_until = time.monotonic() + SELF_WRITE_GRACE_S
-        sq = cb.sequence_number()
+        # ★ 0.5.32: 远端 push 写进来后 "_last_hash"(上次本机发出的内容哈希)必须作废 ——
+        #   否则 A(本机发)→B(对端发)→用户再复制 A 时 h==_last_hash 被 skipped_same
+        #   吞掉, A 永远不再发给对端(两台剪贴板停在 B)
+        self._last_hash = b""
+        sq = None
+        fn = getattr(cb, "last_apply_seq", None)
+        if fn is not None:
+            # ★ 0.5.32: 用 apply 持有剪贴板期间捕获的 seq —— 释放后再读可能已被用户的
+            #   同时复制推进, 那样会把那份用户复制误当成自己写的而永久跳过
+            try:
+                sq = fn()
+            except Exception:  # noqa: BLE001
+                sq = None
+        if sq is None:
+            sq = cb.sequence_number()
         self._self_write_seq = sq
         self._last_seq = sq
 
@@ -95,6 +109,7 @@ class ClipboardSync:
         # ★ 防回环(第一道, Deskflow 的所有权标记): 是我们写的就整轮跳过
         if cb.is_owned_by_us():
             self._last_seq = seq
+            self._last_hash = b""      # ★ 0.5.32: 剪贴板已是别处写入的内容 → 哈希作废
             self.stats["skipped_self"] = \
                 self.stats.get("skipped_self", 0) + 1
             return
@@ -125,9 +140,11 @@ class ClipboardSync:
         if not payload:
             # ★ 0.5.29: 打开成功但内容不支持/为空 → 提交 seq, 别 4Hz 反复读大 DIB
             self._last_seq = seq
+            self._last_hash = b""     # ★ 0.5.32: 剪贴板换了内容(只是不支持) → 哈希作废
             return
         if sum(len(v) for v in payload.values()) > cb.MAX_PAYLOAD:
             self._last_seq = seq          # 明确跳过(过大) → 提交 seq, 别反复读
+            self._last_hash = b""         # ★ 0.5.32: 同上
             self.stats["skipped_big"] = self.stats.get("skipped_big", 0) + 1
             return
         blob = cb.marshall(payload)

@@ -385,6 +385,10 @@ def task_enabled() -> bool | None:
         return True
     if out == "Disabled":
         return False
+    if out == "MISSING":
+        # ★ 0.5.32: 任务不存在(被手工删/已卸载) = 没启用(False), 不是"查不到(None)" ——
+        #   否则 _do_uninstall_admin 会把"-3 无法确认"报给"任务已不存在"的卸载
+        return False
     return None
 
 

@@ -326,14 +326,6 @@ def _cmd_kbdcheck(_args) -> int:
     print("     '窗口曾抢到前台 -> 已交还焦点' 或 '键盘钩子恢复可达'")
     print("  3. 也可直接点一下别的窗口再重跑本命令, 对比结论是否变化。")
     return 1
-    print()
-    print("请**结束**下列程序后重试(Deskflow 的 daemon 会自动重启 core, 两个都要停):")
-    print("  在**管理员** PowerShell 里:")
-    print("    Stop-Process -Name deskflow-core,deskflow-daemon,synergy "
-          "-Force -ErrorAction SilentlyContinue")
-    print("  若提示拒绝访问, 说明它们以更高权限运行 —— 需在管理员窗口执行,")
-    print("  或从服务/计划任务里禁用其自启动。")
-    return 1
 
 
 def _cmd_gui(_args) -> int:

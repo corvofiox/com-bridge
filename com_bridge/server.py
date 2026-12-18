@@ -207,6 +207,7 @@ class Server:
         self._accept_synthetic_input = bool(accept_synthetic_input)
 
         self._stop = threading.Event()
+        self._stop_lock2 = threading.Lock()   # ★ 0.5.32: stop() teardown 串行化
         self._lock = threading.Lock()
         self._fmt_ready = threading.Event()
         self._threads: list[threading.Thread] = []
@@ -668,18 +669,29 @@ class Server:
         #   (正是用户日志里那一串)。
         #   Deskflow 从未踩坑, 因为它**全程不注册 RawInput**。
         #   保留鼠标 RawInput: 越界判定/回声过滤/TAG 判据都依赖它, 且实测无害。
-        self._listener = RawInputListener(
+        listener = RawInputListener(
             on_event=self._on_raw_input_event,
             accept_synthetic=self._accept_synthetic_input,
             register_keyboard=False)
-        self._listener.start()
-        if not self._listener.wait_ready():
+        # ★ 0.5.32: 先挂到 self 再 start —— 并发 stop() 才能看到它并停掉; 挂上后各
+        #   步骤间查 _stop(启动中停止不再留下占端口的 listener / 僵尸 hider)
+        self._listener = listener
+        listener.start()
+        if not listener.wait_ready():
             raise RuntimeError("原始输入监听启动失败")
+        if self._stop.is_set():
+            self.stop()
+            from .agent import HostWaitCancelled
+            raise HostWaitCancelled("启动期间被停止")
         # ★ 光标隐藏器(照搬 Deskflow 的 MSWindowsDesks hider window):
         #   越界交给副机时隐藏本机光标(否则本机光标被钳在边缘可见/可点,
         #   用户会看到"两个光标"), 回到本机时恢复。
         self._hider = CursorHider(hide_on_motion=False, name="ServerHider")
         self._hider.start()
+        if self._stop.is_set():
+            self.stop()
+            from .agent import HostWaitCancelled
+            raise HostWaitCancelled("启动期间被停止")
         # ★ 低级钩子: 穿越期间吞掉本机物理键鼠输入。
         #   这是"点击落到副机而不是主机"的关键 —— RawInput 只观察不消费,
         #   没有它就会出现用户实测的症状: "进入副机后鼠标点击还是落位在主机"。
@@ -2503,8 +2515,17 @@ class Server:
             self._hider.show()
 
     def stop(self) -> None:
+        # ★ 0.5.32: teardown 用锁串行化、每次调用都跑(幂等) —— 以前无锁无守卫:
+        #   start() 的 _stop 检查点与 GUI stopper 线程并发 stop 会重复
+        #   timeEndPeriod/重复打印, 且在 _start_input 中途把属性置 None 令 start 抛
+        #   AttributeError(用户主动取消显示成"启动失败")
+        with self._stop_lock2:
+            self._stop_teardown()
+
+    def _stop_teardown(self) -> None:
         self._stop.set()
-        disable_high_res_timer()
+        if not getattr(self, "_final_done", False):
+            disable_high_res_timer()
         # ★★ 退出前必须**先放行物理输入**再销毁 hider:
         #   若钩子还处于 relay(吞事件)状态而进程退出, 用户会面对一台
         #   "键鼠全无响应"的电脑 —— 最坏的用户体验, 且极难自查。
@@ -2545,6 +2566,11 @@ class Server:
         for obj in (self._cap, self._ren):
             if obj is not None:
                 obj.stop()
+        if not getattr(self, "_final_done", False):
+            self._final_done = True
+            self._print_final_stats()
+
+    def _print_final_stats(self) -> None:
         print(
             f"[server] 停止: local={self.stats['local_frames']} "
             f"peer={self.stats['peer_frames']} rendered={self.stats['rendered_frames']} "

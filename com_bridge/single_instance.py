@@ -96,7 +96,15 @@ def acquire() -> bool:
         kernel32.SetLastError(0)
         h = kernel32.CreateMutexW(None, False, MUTEX_NAME)
         if not h:
-            # 创建失败(极罕见): 保守允许启动, 不让用户完全用不了
+            err = kernel32.GetLastError()
+            if err == 5:
+                # ★ 0.5.32: ERROR_ACCESS_DENIED = 互斥量已被更高完整性级别(提权)实例
+                #   创建 → 已有实例在运行! 以前当作"创建失败放行"导致双开(端口绑定
+                #   失败/双钩子/双托盘/并发写 config)
+                _handle = 0
+                _created = False
+                return False
+            # 创建失败(其它极罕见错误): 保守允许启动, 不让用户完全用不了
             _handle = 0
             _created = True
             return True

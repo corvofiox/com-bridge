@@ -644,7 +644,8 @@ def note_injected_key(vk: int, down: bool) -> bool:
             # ★ 0.5.30: 低级钩子转发来的是**左右具体 VK**(0xA2 左Ctrl / 0xA3 右Ctrl /
             #   0xA0 左Shift / 0xA1 右Shift), 0.5.29 只认 0x11/0x5B/0x10/0xA0 → 主机
             #   转发 Ctrl+V 时 `_inj_down` 里是 0xA2 → 吞键/补发从不触发
-            if vk == 0x56 and (_inj_down & {0x11, 0xA2, 0xA3, 0x5B, 0x5C}):
+            # ★ 0.5.32: 0x5B/0x5C 是 Win 键, 不是 Ctrl —— Win+V(剪贴板历史)不能当 Ctrl+V 吞掉/补发
+            if vk == 0x56 and (_inj_down & {0x11, 0xA2, 0xA3}):
                 _last_vpaste = time.monotonic()
                 swallow = _try_swallow_paste("Ctrl+V")
             elif vk == 0x2D and (_inj_down & {0x10, 0xA0, 0xA1}):
@@ -807,7 +808,7 @@ def _keys_now() -> tuple:
                 bool(g(0x01) & 0x8000),            # VK_LBUTTON
                 bool(g(0x56) & 0x8000),            # 'V'
                 bool(g(0x2D) & 0x8000),            # VK_INSERT
-                bool((g(0x11) | g(0x5B) | g(0xA2) | g(0xA3) | g(0x5C)) & 0x8000),  # Ctrl
+                bool((g(0x11) | g(0xA2) | g(0xA3)) & 0x8000),  # Ctrl(不含 Win 0x5B/0x5C — Win+V 不是粘贴)
                 bool((g(0x10) | g(0xA0) | g(0xA1)) & 0x8000))  # Shift
     except Exception:  # noqa: BLE001
         return (False, False, False, False, False, False)

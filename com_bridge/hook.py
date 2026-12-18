@@ -299,6 +299,9 @@ class LowLevelHook:
         # ★ 0.5.27: relay 期间已转发为 KEY_DOWN 的键(vk -> scan); 交回主机时
         #   给它们各补一条 KEY_UP —— 否则按键被按住时切回, 副机那边永远"按着"
         self._relayed_down: dict = {}
+        # ★ 0.5.32: 已送达本机(未被吞)的键 —— 按住键穿越时本机已收到 down, 其 up
+        #   被吞转发给副机时也要放行给本机, 否则主机侧该键永久按下
+        self._local_down: set = set()
         # 唤醒转发线程的事件(钩子线程 set, 转发线程 wait)
         self._key_wake = threading.Event()
         self._worker: threading.Thread | None = None
@@ -739,7 +742,24 @@ class LowLevelHook:
                             self._enqueue_key(
                                 EV_KEY, flags, vk,
                                 info.scanCode & 0xFFFF, 0, now_us())
+                            if (flags & KEY_UP) and ((vk, _ext) in self._local_down):
+                                # ★ 0.5.32: 按住键穿越后再松开 —— 本机已收到该键的
+                                #   KEY_DOWN(穿越前放行的), 这里不放行 up 会让主机侧
+                                #   该键卡在按下(Shift 点选/Ctrl 拖拽), 直到用户再按一次
+                                self._local_down.discard((vk, _ext))
+                                return user32.CallNextHookEx(None, code, wparam, lparam)
                     return 1
+            # ★ 0.5.32: 放行给本机的键记进 _local_down(配合上面 up 放行)
+            try:
+                _v = info.vkCode & 0xFF
+                if _v != 0xFF and _v not in PASSTHROUGH_VKS:
+                    _e = bool(info.flags & LLKHF_EXTENDED)
+                    if wparam in (0x0105, 0x0101):
+                        self._local_down.discard((_v, _e))
+                    else:
+                        self._local_down.add((_v, _e))
+            except Exception:  # noqa: BLE001
+                pass
             self.stats["kbd_passed"] += 1
             return user32.CallNextHookEx(None, code, wparam, lparam)
         except Exception:  # noqa: BLE001

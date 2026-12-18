@@ -174,7 +174,7 @@ class RAWINPUTHEADER(ctypes.Structure):
         ("dwType", c_uint),
         ("dwSize", c_uint),
         ("hDevice", c_void_p),
-        ("wParam", c_uint),
+        ("wParam", wintypes.WPARAM),   # ★ 0.5.32: WPARAM 是 8 字节, 不是 c_uint
     ]
 
 
@@ -1211,16 +1211,22 @@ class RawInputListener(threading.Thread):
                                                       ctypes.sizeof(RAWINPUTDEVICE)):
                     # ★ 0.5.30: 鼠标已注册成功会**替换**同进程别的监听器的目标 ——
                     #   键盘失败必须回滚注销鼠标(否则那个监听器再也收不到 WM_INPUT)
-                    try:
-                        _u = RAWINPUTDEVICE()
-                        _u.usUsagePage = 0x01
-                        _u.usUsage = 0x02
-                        _u.dwFlags = RIDEV_REMOVE
-                        _u.hwndTarget = None
-                        user32.RegisterRawInputDevices(
-                            byref(_u), 1, ctypes.sizeof(RAWINPUTDEVICE))
-                    except Exception:  # noqa: BLE001
-                        pass
+                    # ★ 0.5.32: 仅当进程里没有别的监听器(_RAW_LIVE==0)才 REMOVE ——
+                    #   否则会把共用该槽的旧监听器也注销掉(以前无条件 REMOVE 静默打断)
+                    if _RAW_LIVE == 0:
+                        try:
+                            _u = RAWINPUTDEVICE()
+                            _u.usUsagePage = 0x01
+                            _u.usUsage = 0x02
+                            _u.dwFlags = RIDEV_REMOVE
+                            _u.hwndTarget = None
+                            user32.RegisterRawInputDevices(
+                                byref(_u), 1, ctypes.sizeof(RAWINPUTDEVICE))
+                        except Exception:  # noqa: BLE001
+                            pass
+                    else:
+                        print("[input] !! RawInput 键盘注册失败; 同进程另有监听器, "
+                              "未回滚鼠标注册(该槽已被本窗口替换)", flush=True)
                     raise OSError("RegisterRawInputDevices(keyboard) 失败")
             elif _RAW_LIVE == 0:
                 # ★ 显式**注销**键盘 RawInput(不只是"不注册")。

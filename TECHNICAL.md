@@ -1000,3 +1000,46 @@ python -m com_bridge.cli selfcheck
       渲染循环持锁重活、bind_addr/prefer_rate、采样率非 48k 倍数、无 numpy 浮点回退、
       Card._on_resize 防抖与 UI DPI/夹屏、_post_ui 跨线程 after、日志窗 pending 截断等。
     * 回归锁: tests/test_review_fixes_0_5_31.py(7 项); 全量 1081 passed/1 skipped/1 env tray。
+
+74. **0.5.32: 第六轮全量审查(从零重读, 2026-12-18)**。
+    * clip: clipboard_sync `note_self_write()` 与"剪贴板换了内容但没发"分支(is_owned_by_us/
+      空/超大)都作废 `_last_hash` —— 修复 A(本机发)→B(远端写)→再复制 A 被 skipped_same
+      吞掉、两台停在 B; note_self_write 优先用 apply 在**持有剪贴板期间**捕获的 seq
+      (`clipboard.last_apply_seq()`, 释放后再读可能已推进成用户新复制 → 被误当自写跳过);
+      CF_HTML 原字节透传(归一 LF→写回 CRLF 会破坏头里的字节偏移, Word/Teams 粘出乱码);
+      `pending_paths()` 局部引用防 list(None) TypeError; 粘贴手势的 Ctrl 集合去掉
+      0x5B/0x5C(Win 键 —— Win+V 剪贴板历史不再被当 Ctrl+V 吞掉/补发)。
+    * transport: `_track_seq()` 返回是否交付 —— 重复包/迟到旧包不再进 _on_frame
+      (以前只计数照样 push → 重复播放/乱序嗗哒); InputReceiver 心跳/短包/坏包分支先
+      _flush()(不再把攒批输入拖到 0.5s 超时); AudioSender sendto 失败计数+限频日志。
+    * audio: pop_aligned 的 input_budget `max(1, ...)`(max_frames=1 且 ratio<1 时
+      以前恒 0 饿死)。
+    * cursor: 刹车(_steal_disabled)判定移到 `SetWindowPos(SWP_SHOWWINDOW)` **之前** ——
+      0.5.31 删掉 timer/_shown 后先显示的全屏透明窗口再也没人收回; 必须做隐藏时才显示。
+    * hook: `_local_down` 跟踪已放行给本机的键 —— 按住键穿越后松开的 KEY_UP 除了转发
+      副机也 CallNextHookEx 给本机(以前被吞, 主机侧 Shift/Ctrl 卡住); 放行分支记账。
+    * input: RAWINPUTHEADER.wParam 改 wintypes.WPARAM(8 字节); 键盘 RawInput 注册失败
+      的回滚仅 `_RAW_LIVE==0` 时 REMOVE(否则把同进程其它监听器一并注销)。
+    * server: `stop()` 用 `_stop_lock2` 包 `_stop_teardown()`(串行/每次幂等, 定时器与
+      统计打印用 `_final_done` 一次); `_start_input` 先挂 listener 再 start 并各步查
+      `_stop` → stop() + HostWaitCancelled(不再 AttributeError/僵尸 hider)。
+    * agent: `stop()` 改为锁内跑完整幂等 teardown(取消 `_stop_done` 一次性早退 —— 它让
+      `_abort_if_stopped()` 的清理永远死代码, 启动中停止会泄漏 24801/24803 端口、hider
+      及 `_muted` 永久静音); EV_KEY/鼠标键注入+记账同进 `_down_guard_lock`;
+      EV_MOUSE_MODS 改 GetAsyncKeyState; 新增 `_release_snapshot_mods()`, 两条交还
+      控制权路径同时释放鼠标键+快照修饰键; `_resync_loop` 捕获 Exception(别让非 OSError
+      杀掉重连线程)。
+    * gui/tray: 焦点监控补 GetAncestor/GetShellWindow 的 HWND 原型(stdsd 64 位不截断);
+      运行/启动/停止中拒绝切换角色(恢复旧选中); 校验失败重绘状态胶囊; 日志窗口隐藏期
+      待刷新批不再只插最后 1500 行。
+    * misc: single_instance CreateMutexW 返回 ERROR_ACCESS_DENIED 视为"已有更高权限实例"
+      (不再放行双开); elevated.task_enabled 对 MISSING 返回 False(任务已不存在时卸载
+      不再报 -3); update_check 查失败保留上次的 update_latest/url; cli 删 return 后死代码。
+    * 未改(记录): 剪贴板超大图片上限/配置项、_read_global 预读上限、_cleanup_after_copy
+      的"拷完"判据、ClipInbox 多连接共享状态、24-bit、Resampler 积压相位、COM 跨线程
+      stop 与循环体异常兜底、渲染循环持锁、输入目标状态机锁、server PLACE/MODS 重检、
+      GUI DPI 缩放与窗口夹屏、_post_ui 跨线程 after、主题切换保留输入、BigButton 绑定、
+      提权写数据的 High 完整性标签、task_exists 主线程同步、结果文件父子 TEMP 路径等。
+    * 回归锁: tests/test_review_fixes_0_5_32.py(7 项); 另微调 test_hook_control(Server.stop
+      委托 _stop_teardown)/test_review_fixes_0_5_29(last_apply_seq 回退);
+      全量 1088 passed/1 skipped/1 env tray。

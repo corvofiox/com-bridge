@@ -405,7 +405,8 @@ class LogWindow(_BaseWindow):
         if self._pending:
             batch = self._pending
             self._pending = []
-            for line in batch[-1500:]:
+            # ★ 0.5.32: 以前只插 batch[-1500:], 隐藏期间超过 1500 行的早段日志静默丢失
+            for line in batch:
                 self._insert(line)
         try:
             n = 0

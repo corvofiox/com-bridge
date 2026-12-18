@@ -891,6 +891,18 @@ class ComBridgeGui:
         不同。各自只显示自己需要的东西, 用户就不会在副机上纠结方位框
         (它对副机毫无意义, 之前展示它直接导致配置填反的事故)。
         """
+        want = self._role_var.get()
+        if (self._role is not None or self._pending_role is not None
+                or self._pending_kind is not None):
+            # ★ 0.5.32: 运行/启动/停止中不允许切角色 —— 以前立刻改配置与托盘标签,
+            #   下次以错误角色自启(副机被当主电脑), 主电脑还可能去连旧 IP
+            try:
+                self._role_var.set(getattr(self, "_role_sel", "server"))
+            except Exception:  # noqa: BLE001
+                pass
+            self._put_log("!! 请先停止服务再切换角色")
+            return
+        self._role_sel = want
         self._rebuild_config_for(self._role_var.get())
         # ★ 记忆角色(用户切到副机后再开机, 应该还是副机)
         try:
@@ -917,11 +929,15 @@ class ComBridgeGui:
             jitter = float(self._jitter_var.get())
         except ValueError:
             self._put_log("!! 延迟目标必须是数字")
+            self._set_state("延迟目标非法")
+            self._set_hero_state("idle")    # ★ 0.5.32: 胶囊重绘(以前只改字符串不显示)
             return
         if not math.isfinite(jitter) or jitter <= 0:
             # ★ 0.5.23: "nan"/"inf"/负数 之前能存进 config.json, 下次启动
             #   _fmt_num(nan) -> int(nan) 直接崩, 程序再也起不来。
             self._put_log("!! 延迟目标必须是正数")
+            self._set_state("延迟目标非法")
+            self._set_hero_state("idle")
             return
         # ★ 方位只在主电脑上配置(它会被下发给副机); 副机的配置区里根本
         #   没有这个框(见 _build_config_agent) —— 从根上杜绝"副机填了
@@ -931,6 +947,7 @@ class ComBridgeGui:
         if is_agent and not host:
             self._put_log("!! 请先填写主电脑的 IP(在主电脑上用 ipconfig 查看)")
             self._set_state("缺少主电脑 IP")
+            self._set_hero_state("idle")   # ★ 0.5.32
             return
         # 切换 stdout 重定向, 让角色的 print 进日志区
         sys.stdout = self._tee
@@ -1088,6 +1105,17 @@ class ComBridgeGui:
         try:
             import ctypes
             user32 = ctypes.windll.user32
+            # ★ 0.5.32: GetAncestor/GetShellWindow 未声明原型 → 默认 c_int 会把 64 位
+            #   HWND 截断/符号扩展错(GetForegroundWindow 在 cursor.py 按 HWND 返回),
+            #   top/wt 与 fg 永不相等、焦点监控与"交还焦点"失效
+            try:
+                from ctypes import wintypes as _wt
+                user32.GetAncestor.argtypes = [_wt.HWND, _wt.UINT]
+                user32.GetAncestor.restype = _wt.HWND
+                user32.GetShellWindow.argtypes = []
+                user32.GetShellWindow.restype = _wt.HWND
+            except Exception:  # noqa: BLE001
+                pass
             # ★★★ 顶层 hwnd **每次动态解析**, 不缓存!
             #   实测坑: 首次调用时窗口可能尚未完全成型(或 Tk 应用主题后
             #   重建了窗口层级), 缓存的 _top_hwnd 会指向**错误窗口** ——

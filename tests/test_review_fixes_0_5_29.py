@@ -91,6 +91,9 @@ def test_self_write_grace_drops_only_own_seq(monkeypatch):
     monkeypatch.setattr(cs.cb, "sample", lambda: {cs.cb.FMT_TEXT: b"hello"})
     monkeypatch.setattr(cs.cb, "marshall", lambda p: b"blob")
     monkeypatch.setattr(cs.cb, "describe", lambda p: "text")
+    # ★ 0.5.32: note_self_write 会先取 apply 期间捕获的 seq; 这里模拟 apply 调用方
+    #   无捕获(返回 None) → 回退 sequence_number
+    monkeypatch.setattr(cs.cb, "last_apply_seq", lambda: None, raising=False)
     sync = cs.ClipboardSync(on_copy=lambda b: sent.append(b))
     sync._last_seq = 0
     sync.note_self_write()             # seq=1 是自己写的 → 忽略

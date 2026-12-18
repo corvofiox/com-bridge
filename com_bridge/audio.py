@@ -1097,7 +1097,8 @@ class AlignedStreamBuffer:
             #   输入预算 = max_frames × ratio(保守取 ratio≥0.99 的下界)。
             eff_ratio = ratio_override if ratio_override is not None \
                 else self._tracker.ratio
-            input_budget = int(max_frames * max(0.9, eff_ratio))
+            # ★ 0.5.32: max_frames==1 且 ratio<1 时 int(...) = 0 → 恒返回 None(饿死)
+            input_budget = max(1, int(max_frames * max(0.9, eff_ratio)))
             out_frames = 0
             chunks: list[bytes] = []
             while self._buf and out_frames < input_budget:

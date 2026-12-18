@@ -308,8 +308,12 @@ class AudioSender:
             return
         try:
             self._sock.sendto(pkt, self.addr)
-        except OSError:
-            pass
+        except OSError as exc:
+            # ★ 0.5.32: 以前静默 pass —— 网卡 down/不可达时音频消失却无诊断可见
+            self.send_errors = getattr(self, "send_errors", 0) + 1
+            if self.send_errors <= 3 or self.send_errors % 2000 == 0:
+                print(f"[audio-tx] !! 发送失败#{self.send_errors}: "
+                      f"{type(exc).__name__}: {exc}", flush=True)
 
     def close(self) -> None:
         try:
@@ -449,7 +453,10 @@ class AudioReceiver(_BoundThread):
             if ch <= 0 or fbs == 0 or not pcm or len(pcm) % (fbs * ch):
                 self.bad_packets = getattr(self, "bad_packets", 0) + 1
                 continue
-            self._track_seq(hdr.seq)
+            # ★ 0.5.32: 重复包/迟到旧包不能进回调 —— 以前只计数, 随后仍 push 进
+            #   AlignedStreamBuffer → 重复播放/乱序插入(咔哒声)且污染到达率估计
+            if not self._track_seq(hdr.seq):
+                continue
             self.frames_received += 1
             if self._on_frame is not None:
                 try:
@@ -479,9 +486,11 @@ class AudioReceiver(_BoundThread):
           区分办法: 向后跳超过 RESYNC_THRESHOLD 视为发送端重启(记 resync),
           只有小幅前向跳才计入 lost。
         """
+        """返回值: True = 新帧, 应交付回调; False = 重复/迟到的旧包, 丢弃。
+        ★ 0.5.32: 以前无返回值, 调用方照样把 dup/迟到包送进音频缓冲。"""
         if self.last_seq < 0:
             self.last_seq = seq
-            return
+            return True
         delta = (seq - self.last_seq) & 0xFFFF
         # ★ 0.5.23: 迟到的旧包(乱序, 只比 last_seq 小一点点)之前会被算成"大幅跳变"
         #   → resync+1 且把 last_seq 往回拨, 下一包又被记成丢包(虚报)。
@@ -489,9 +498,10 @@ class AudioReceiver(_BoundThread):
         back = (self.last_seq - seq) & 0xFFFF
         if back and back <= 32 and delta > self.RESYNC_THRESHOLD:
             self.dupes += 1
-            return
+            return False
         if delta == 0:
             self.dupes += 1
+            return False
         elif delta == 1:
             pass                                   # 正常连续
         elif delta <= self.RESYNC_THRESHOLD:
@@ -500,6 +510,7 @@ class AudioReceiver(_BoundThread):
             # 大幅跳变: 发送端重启或严重乱序, 重新对齐而不是虚报丢包
             self.resyncs += 1
         self.last_seq = seq
+        return True
 
     def stop(self) -> None:
         self._stop_ev.set()
@@ -797,16 +808,20 @@ class InputReceiver(_BoundThread):
                         self._on_heartbeat(addr)
                     except Exception:  # noqa: BLE001
                         pass
+                # ★ 0.5.32: 心跳/短包/坏包不能把攒着的输入事件拖到 0.5s 超时才交付
+                self._flush()
                 continue
             # 输入事件是 19 字节(INPUT_HEADER_SIZE)。这里曾硬编码 24,
             # 于是所有合法事件都被当成残包静默丢弃, 输入功能整体失效。
             if len(data) < INPUT_HEADER_SIZE:
                 self.short_packets += 1
+                self._flush()
                 continue
             try:
                 ev = InputEvent.unpack(data)
             except ValueError:
                 self.bad_packets += 1
+                self._flush()
                 continue
             self.events += 1
             self._push_incoming(ev)
