@@ -28,15 +28,18 @@ import ctypes
 import os
 import subprocess
 import sys
+import tempfile
 import time
 
 TASK_NAME = "ComBridgeElevatedAutostart"
-_RESULT_TIMEOUT_S = 25.0
+_RESULT_TIMEOUT_S = 45.0   # ★ 0.5.31: 要盖住子进程最坏(30s powershell + 6s 查询)
 
 
 def _result_path(tag: str) -> str:
-    return os.path.join(os.environ.get("TEMP", "."),
-                        f"combridge_elev_{tag}.txt")
+    # ★ 0.5.31: TEMP 为空/未设时以前进 cwd(相对路径) → 父子进程 cwd 不同就对不上;
+    #   用 tempfile.gettempdir() 并绝对化
+    base = os.environ.get("TEMP") or tempfile.gettempdir()
+    return os.path.abspath(os.path.join(base, f"combridge_elev_{tag}.txt"))
 
 
 def is_elevated() -> bool:
@@ -90,6 +93,9 @@ def task_exists(force: bool = False) -> bool:
     if cached is not None and not force:
         return bool(cached)
     result = _query_task_real(0.35)
+    if result is None:
+        # ★ 0.5.31: 冷启动/杀软下 schtasks 可达 1~3s —— 0.35s 不够, 再给一次机会
+        result = _query_task_real(2.0)
     # ★ 0.5.30: 查询失败/超时(None)不再缓存成 False —— 以前一次偶发超时就永久
     #   认为"管理员任务不存在"(不重提权/界面错/又写 HKCU 导致登录双启动)
     if result is not None:
@@ -415,6 +421,10 @@ def _do_uninstall_admin() -> int:
     任务禁用着 = 之前没开自启 -> 什么都不用补。
     """
     was_auto = task_enabled()
+    if was_auto is None:
+        # ★ 0.5.31: 查询失败/超时(None) ≠ 原本没开自启 —— 以前会把用户开着的开机自启
+        #   静默丢掉; 无法确认就中止卸载
+        return -3
     rc = _do_unregister()
     if rc == 0 and was_auto:
         try:

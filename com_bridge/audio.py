@@ -148,36 +148,38 @@ class LoopbackCapture:
             IAudioClient
         )
         mix = ac.GetMixFormat()
-        fmt = mix.contents
-        self.rate = fmt.nSamplesPerSec
-        self.channels = fmt.nChannels
-        self.bits = fmt.wBitsPerSample
-        self.block_align = fmt.nBlockAlign
+        try:
+            fmt = mix.contents
+            self.rate = fmt.nSamplesPerSec
+            self.channels = fmt.nChannels
+            self.bits = fmt.wBitsPerSample
+            self.block_align = fmt.nBlockAlign
 
-        zero = GUID("{00000000-0000-0000-0000-000000000000}")
-        # ★★★ 只用 LOOPBACK, **不加** AUTOCONVERTPCM / SRC_DEFAULT_QUALITY
-        #   (2026-10-19 关键修正, 这是"音频有杂音"的真凶之一)。
-        #
-        #   这两个标志会让 WASAPI 用**默认质量的采样率转换器**处理音频:
-        #       AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM  (0x80000000)
-        #       AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY (0x08000000)
-        #   实测后果(等间隔脉冲串测试, tools/diagnose_capture_fidelity.py):
-        #       * 脉冲间隔完美(0.00ms 误差) -> 时间轴没错
-        #       * 但**主频偏移**: 源 2016Hz -> 采集 1992Hz (−1.2%)
-        #       * 频谱形状相关只有 0.597(接近 1 才算一致)
-        #   即: 波形被那个"默认质量"重采样器**改变了**。
-        #   对单频正弦听不出大问题(只是音调略低), 但对音乐这种宽带信号,
-        #   它的插值误差就是**持续的沙沙声** —— 正是用户反复报的杂音。
-        #
-        #   为什么根本不需要它: 我们传入的 `mix` 就是设备的**原生混音格式**
-        #   (GetMixFormat), 采集端与设备格式天然一致, 不存在"需要转换"的
-        #   情况。加了它反而凭空引入一次劣质重采样。
-        ac.Initialize(
-            AUDCLNT_SHARED,
-            AUDCLNT_STREAMFLAGS_LOOPBACK,
-            self.BUFFER_DURATION_HNS, 0, mix, zero,
-        )
-        _co_task_free(mix)
+            zero = GUID("{00000000-0000-0000-0000-000000000000}")
+            # ★★★ 只用 LOOPBACK, **不加** AUTOCONVERTPCM / SRC_DEFAULT_QUALITY
+            #   (2026-10-19 关键修正, 这是"音频有杂音"的真凶之一)。
+            #
+            #   这两个标志会让 WASAPI 用**默认质量的采样率转换器**处理音频:
+            #       AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM  (0x80000000)
+            #       AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY (0x08000000)
+            #   实测后果(等间隔脉冲串测试, tools/diagnose_capture_fidelity.py):
+            #       * 脉冲间隔完美(0.00ms 误差) -> 时间轴没错
+            #       * 但**主频偏移**: 源 2016Hz -> 采集 1992Hz (−1.2%)
+            #       * 频谱形状相关只有 0.597(接近 1 才算一致)
+            #   即: 波形被那个"默认质量"重采样器**改变了**。
+            #   对单频正弦听不出大问题(只是音调略低), 但对音乐这种宽带信号,
+            #   它的插值误差就是**持续的沙沙声** —— 正是用户反复报的杂音。
+            #
+            #   为什么根本不需要它: 我们传入的 `mix` 就是设备的**原生混音格式**
+            #   (GetMixFormat), 采集端与设备格式天然一致, 不存在"需要转换"的
+            #   情况。加了它反而凭空引入一次劣质重采样。
+            ac.Initialize(
+                AUDCLNT_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK,
+                self.BUFFER_DURATION_HNS, 0, mix, zero,
+            )
+        finally:
+            _co_task_free(mix)
         self.buffer_frames = ac.GetBufferSize()
         out = ac.GetService(ctypes.byref(IID_IAudioCaptureClient))
         # 必须持有 out 的引用! comtypes 的 IUnknown 包装在 __del__ 里 Release,
@@ -442,16 +444,18 @@ class LoopbackRenderer:
             IAudioClient
         )
         mix = ac.GetMixFormat()
-        fmt = mix.contents
-        self.rate = fmt.nSamplesPerSec
-        self.channels = fmt.nChannels
-        self.bits = fmt.wBitsPerSample
-        self.block_align = fmt.nBlockAlign
+        try:
+            fmt = mix.contents
+            self.rate = fmt.nSamplesPerSec
+            self.channels = fmt.nChannels
+            self.bits = fmt.wBitsPerSample
+            self.block_align = fmt.nBlockAlign
 
-        zero = GUID("{00000000-0000-0000-0000-000000000000}")
-        ac.Initialize(AUDCLNT_SHARED, 0,
-                      self.BUFFER_DURATION_HNS, 0, mix, zero)
-        _co_task_free(mix)
+            zero = GUID("{00000000-0000-0000-0000-000000000000}")
+            ac.Initialize(AUDCLNT_SHARED, 0,
+                          self.BUFFER_DURATION_HNS, 0, mix, zero)
+        finally:
+            _co_task_free(mix)
         self.buffer_frames = ac.GetBufferSize()
         out = ac.GetService(ctypes.byref(IID_IAudioRenderClient))
         # 同 LoopbackCapture: 必须持有 out 引用, 否则悬垂指针

@@ -563,19 +563,25 @@ def apply(payload: dict[str, bytes], timeout_s: float = 0.0) -> bool:
         # 由调用方先把文件写进磁盘, 再把实际路径放进同名的 payload 键
         # (见 clip_transfer 的 _apply_files)。这里只处理路径列表。
         files = payload.get(FMT_FILES)
+        files_failed = False
         if files:
             try:
                 paths = unpack_paths(files)
                 if paths and _set_hdrop_deferred_locked(paths):
                     wrote = True
+                else:
+                    # ★ 0.5.31: 文件登记失败要整体算失败 —— 以前文本已 wrote=True 就
+                    #   返回成功, 剪贴板上根本没有 CF_HDROP(文件永远粘不出来), 调用方
+                    #   还 ACK 成功并保留 _PENDING 登记
+                    files_failed = True
             except Exception:  # noqa: BLE001
-                pass
-        if wrote:
+                files_failed = True
+        if wrote and not files_failed:
             # 所有权标记: 只有 1 字节, 目的就是让 is_owned_by_us() 认出来
             of = ownership_format()
             if of:
                 _set_clip_fmt(of, _alloc_global(b"\x01"))
-        ok = wrote
+        ok = wrote and not files_failed
     finally:
         _close_clipboard()
     return ok

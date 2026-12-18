@@ -960,6 +960,9 @@ class RawInputListener(threading.Thread):
         try:
             if msg == WM_INPUT:
                 self._handle_raw(wparam, lparam)
+                # ★ 0.5.31: MSDN 要求处理 WM_INPUT 后仍调 DefWindowProc(系统做 raw
+                #   input 缓冲清理); 以前直接 return 0 从不调用
+                user32.DefWindowProcW(hwnd, msg, wparam, lparam)
                 return 0
         except Exception as exc:  # noqa: BLE001
             self.size_errors += 1
@@ -1063,18 +1066,27 @@ class RawInputListener(threading.Thread):
         if rm.usFlags & 0x01:
             # ★ 0.5.30: 绝对坐标设备(RDP/数位板/触摸绝对指针) → 与上次绝对位置
             #   做差并折算成像素相对位移(以前条件写反, 永远不报 → 副机光标不动)
+            # ★ 0.5.31: MOUSE_VIRTUAL_DESKTOP 用整个虚拟桌面尺寸折算(不再用主屏);
+            #   保留小数余量(每步 <0.5px 的慢速绝对移动不再被 round 归零)
             try:
-                sw = int(user32.GetSystemMetrics(0)) or 1
-                sh = int(user32.GetSystemMetrics(1)) or 1
-                ax, ay = int(rm.lLastX), int(rm.lLastY)
-                if rm.usFlags & 0x02:            # MOUSE_VIRTUAL_DESKTOP
-                    ax &= 0xFFFF
-                    ay &= 0xFFFF
+                vd = bool(rm.usFlags & 0x02)
+                if vd:
+                    _vd = virtual_desktop()
+                    sw = int(_vd.width) or 1
+                    sh = int(_vd.height) or 1
+                    ax, ay = int(rm.lLastX) & 0xFFFF, int(rm.lLastY) & 0xFFFF
+                else:
+                    sw = int(user32.GetSystemMetrics(0)) or 1
+                    sh = int(user32.GetSystemMetrics(1)) or 1
+                    ax, ay = int(rm.lLastX), int(rm.lLastY)
                 prev = getattr(self, "_abs_prev", None)
-                self._abs_prev = (ax, ay)
-                if prev is not None:
-                    dx = int(round((ax - prev[0]) * sw / 65535.0))
-                    dy = int(round((ay - prev[1]) * sh / 65535.0))
+                self._abs_prev = (ax, ay, vd)
+                if prev is not None and prev[2] == vd:
+                    _res = getattr(self, "_abs_res", (0.0, 0.0))
+                    fx = _res[0] + (ax - prev[0]) * sw / 65535.0
+                    fy = _res[1] + (ay - prev[1]) * sh / 65535.0
+                    dx, dy = int(round(fx)), int(round(fy))
+                    self._abs_res = (fx - dx, fy - dy)
                     if dx or dy:
                         from .protocol import InputEvent
                         self._safe_emit(InputEvent(EV_MOUSE_MOVE_REL, 0, 0,
@@ -1082,6 +1094,9 @@ class RawInputListener(threading.Thread):
             except Exception:  # noqa: BLE001
                 pass
         elif rm.lLastX or rm.lLastY:
+            # 相对事件 → 绝对坐标基准失效(模式/设备可能已切换), 复位基准与余量
+            self._abs_prev = None
+            self._abs_res = (0.0, 0.0)
             from .protocol import InputEvent
             self._safe_emit(InputEvent(EV_MOUSE_MOVE_REL, 0, 0,
                                        rm.lLastX, rm.lLastY, ts))

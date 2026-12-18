@@ -852,7 +852,9 @@ class TrayIcon:
             user32.AppendMenuW(hmenu, MF_STRING, CMD_SHOW, "显示窗口")
             user32.AppendMenuW(hmenu, MF_STRING, CMD_LOG, "查看日志")
             user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
-            if self.running:
+            # ★ 0.5.31: 等待主电脑时 gui 调 set_status(False, state="waiting") ——
+            #   只看 running 会显示"启动服务"且点了被守卫拦(无法从托盘取消等待)
+            if self.running or self.state != "off":
                 user32.AppendMenuW(hmenu, MF_STRING, CMD_STOP, "停止服务")
             else:
                 user32.AppendMenuW(hmenu, MF_STRING, CMD_START, "启动服务")

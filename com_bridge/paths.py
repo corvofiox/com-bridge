@@ -45,19 +45,22 @@ def _is_writable(d: str) -> bool:
     """
     import tempfile
     tmp = None
+    ok = False
     try:
         os.makedirs(d, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix=".write_test_", dir=d)
         os.close(fd)
-        os.remove(tmp)
-        return True
+        ok = True
     except OSError:
-        if tmp:
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
-        return False
+        ok = False
+    # ★ 0.5.31: 删临时文件失败(Defender/索引器短暂占用)不能反过来判"不可写" ——
+    #   mkstemp 成功已证明目录可写; 清理只是 best-effort
+    if tmp:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    return ok
 
 
 _CACHE: dict = {}     # (env/frozen/exe/localappdata) -> 解析结果
@@ -114,6 +117,10 @@ def migrate_from_legacy() -> None:
         if os.path.normcase(os.path.abspath(new)) == \
                 os.path.normcase(os.path.abspath(old)):
             return
+        marker = os.path.join(new, ".legacy_migrated")
+        if os.path.exists(marker):
+            return                     # ★ 0.5.31: 迁移只用一次 —— 否则删了新配置后
+            #                              下次 load 会把旧 config 又抄回来(角色复活)
         dst = os.path.join(new, "config.json")
         src = os.path.join(old, "config.json")
         if not os.path.exists(dst) and os.path.exists(src):
@@ -137,5 +144,10 @@ def migrate_from_legacy() -> None:
                 except OSError:
                     pass
                 raise
+        try:
+            with open(marker, "w", encoding="utf-8") as f:
+                f.write("1")
+        except OSError:
+            pass
     except OSError:
         pass

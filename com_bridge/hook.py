@@ -675,7 +675,10 @@ class LowLevelHook:
             # ★★ 逃生键判定: 必须在 TAG 过滤与 relay 判定**之前**,
             #   而且要看到**每一个**键(含被吞掉的 Ctrl/Alt), 所以放在这里。
             #   回调里只置标志 + 唤醒转发线程, 不做任何实际工作。
-            if self._on_panic is not None:
+            # ★ 0.5.31: 本进程注入(TAG)不喂 PanicCombo —— 注入的 Ctrl+V 等会污染
+            #   逃生键按下集合, 之后物理 Esc 误触发强制释放; 仍保持判定在 TAG 过滤
+            #   之前(见测试/源码顺序约定), 只是 TAG 事件不进状态机
+            if self._on_panic is not None and extra != InputInjector.TAG:
                 try:
                     if self._panic_combo.feed(
                             info.vkCode & 0xFF,
@@ -713,28 +716,30 @@ class LowLevelHook:
                 #   不在锁里做任何重活); 表键改 (vk, ext) —— 主回车/小键盘回车共
                 #   用 VK_RETURN, 只按 vk 存会互相覆盖
                 with self._relay_lock:
-                    if self._relay:
-                        if self._on_key_event is not None:
-                            vk = info.vkCode & 0xFF
-                            if vk != 0xFF:  # 与 RawInputListener._emit_key 同款早退
-                                flags = KEY_UP if wparam in (0x0105, 0x0101) \
-                                    else KEY_DOWN
-                                _ext = bool(info.flags & LLKHF_EXTENDED)
-                                if _ext:
-                                    flags |= KEY_EXTENDED
-                                try:
-                                    if flags & KEY_UP:
-                                        self._relayed_down.pop((vk, _ext), None)
-                                    else:
-                                        self._relayed_down[(vk, _ext)] = (
-                                            info.scanCode & 0xFFFF, _ext)
-                                except Exception:  # noqa: BLE001
-                                    pass
-                                self._enqueue_key(
-                                    EV_KEY, flags, vk,
-                                    info.scanCode & 0xFFFF, 0, now_us())
-                        return 1
-                return 1
+                    if not self._relay:
+                        # ★ 0.5.31: 拿锁后发现 relay 已被 set_relay(False) 关掉 →
+                        #   放行(以前落到 return 1, 把这次按键吞掉没人收到)
+                        return user32.CallNextHookEx(None, code, wparam, lparam)
+                    if self._on_key_event is not None:
+                        vk = info.vkCode & 0xFF
+                        if vk != 0xFF:  # 与 RawInputListener._emit_key 同款早退
+                            flags = KEY_UP if wparam in (0x0105, 0x0101) \
+                                else KEY_DOWN
+                            _ext = bool(info.flags & LLKHF_EXTENDED)
+                            if _ext:
+                                flags |= KEY_EXTENDED
+                            try:
+                                if flags & KEY_UP:
+                                    self._relayed_down.pop((vk, _ext), None)
+                                else:
+                                    self._relayed_down[(vk, _ext)] = (
+                                        info.scanCode & 0xFFFF, _ext)
+                            except Exception:  # noqa: BLE001
+                                pass
+                            self._enqueue_key(
+                                EV_KEY, flags, vk,
+                                info.scanCode & 0xFFFF, 0, now_us())
+                    return 1
             self.stats["kbd_passed"] += 1
             return user32.CallNextHookEx(None, code, wparam, lparam)
         except Exception:  # noqa: BLE001

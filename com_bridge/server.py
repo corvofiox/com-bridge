@@ -307,6 +307,8 @@ class Server:
     # -- 启动 ----------------------------------------------------------
 
     def start(self) -> None:
+        if self._stop.is_set():
+            return                         # ★ 0.5.31: 已 stop 过就别再起任何对象/线程
         # ★ 0.5.29: __init__ 里取的 _start_mono 在对象构造 >1s 后才 start 时会让
         #   起播"等突发落定"逻辑失效 —— 以真正 start() 时刻为准
         self._start_mono = time.monotonic()
@@ -314,14 +316,27 @@ class Server:
         # 音频路径要求亚毫秒调度, 必须先调高定时器分辨率
         enable_high_res_timer()
         self._start_audio()
+        if self._stop.is_set():
+            # ★ 0.5.31: 启动途中被 stop(那时后续对象还没建, stop 看不到它们)
+            self.stop()
+            return
         # ★ 顺序很重要: **先 _start_input 再 _start_discovery**。
         #   _start_discovery 会启动控制服务端, agent 一连上就会触发
         #   _on_client_connect -> _ensure_input_tx -> use_socket(接收端)。
         #   若此时 _input_rx 还没创建, use_socket 什么也借不到, 输入事件就会
         #   从 InputSender 的**临时端口**发出 —— 端口限制型 NAT 会把它丢弃。
         #   症状极具误导性: 心跳(从 24801 发)全部到达, 事件全丢。
+        if self._stop.is_set():
+            self.stop()
+            return
         self._start_input()
+        if self._stop.is_set():
+            self.stop()
+            return
         self._start_discovery()
+        if self._stop.is_set():
+            self.stop()
+            return
         print("[server] 就绪。Ctrl+C 停止。", flush=True)
 
     def _start_audio(self) -> None:
@@ -352,7 +367,12 @@ class Server:
     def _capture_loop(self) -> None:
         """诊断用: 采集本机音频(默认关闭, 见 _render_loop 反馈回路说明)。"""
         assert self._cap is not None
-        self._cap.start()
+        try:
+            self._cap.start()
+        except Exception as exc:  # noqa: BLE001
+            self.stats["audio_start_error"] = f"{type(exc).__name__}: {exc}"
+            print(f"[server] !! 采集设备启动失败: {exc}", flush=True)
+            return
         with self._lock:
             self._local = AlignedStreamBuffer(
                 channels=self._cap.channels, block_align=self._cap.block_align,
@@ -520,8 +540,12 @@ class Server:
         ★ 判据用**前 24 位相同**: 家用/办公 LAN 几乎都是 /24。
         """
         try:
-            if not cur_host or not hb_host or cur_host == hb_host:
+            if not cur_host or not hb_host:
                 return False
+            if cur_host == hb_host:
+                # ★ 0.5.31: 同一 IP = 同一网段(以前返回 False → 同 IP 不同端口的心跳
+                #   会被当"更优地址"把当前目标端口覆盖掉)
+                return True
             return (".".join(cur_host.split(".")[:3])
                     == ".".join(hb_host.split(".")[:3]))
         except Exception:  # noqa: BLE001
@@ -690,6 +714,9 @@ class Server:
         """
         if self._stop.is_set():
             return              # ★ 0.5.30: 停止后 ControlServer 缓冲里的 CAPS 不再建目标
+        # ★ 0.5.31: 每次(重)连都重置失联计时 —— 以前只在首次建 _input_tx 的分支重置,
+        #   断线>5s 重连后旧时间戳会让新连接上的第一次穿越立刻被判"失联"强制收回
+        self._last_peer_heartbeat = time.monotonic()
         if peer_host in _local_addresses():
             print(
                 f"[server] !! 警告: 对端地址 {peer_host} 是本机地址。\n"
@@ -884,7 +911,7 @@ class Server:
         from . import clipboard as cb
         if not payload:
             return
-        ok = cb.apply(payload)
+        ok = cb.apply(payload, timeout_s=1.5)   # ★ 0.5.31: 接收端可能正在 WM_RENDERFORMAT 持锁等拉取(最长 1.2s)
         # ★ 0.5.30: 登记必须挪到 apply **之后** —— 以前先读的序列号是写入前的值,
         #   apply 的 EmptyClipboard/SetClipboardData 会把 seq 推进 → 宽限期兜底里
         #   seq == _self_write_seq 永不成立(死代码)
@@ -1044,7 +1071,14 @@ class Server:
         from .clock import raise_audio_thread_priority
         print(f"[server] 渲染线程优先级: {raise_audio_thread_priority()}",
               flush=True)
-        self._ren.start()
+        try:
+            self._ren.start()
+        except Exception as exc:  # noqa: BLE001
+            # ★ 0.5.31: 设备被禁用/拔出时 start 抛 COMError → 渲染线程静默死亡而界面
+            #   还显示"运行中"; 记下并让错误可见
+            self.stats["audio_start_error"] = f"{type(exc).__name__}: {exc}"
+            print(f"[server] !! 渲染设备启动失败: {exc}", flush=True)
+            return
         self._fader = BoundaryFader(
             channels=self._ren.channels,
             block_align=self._ren.block_align,
@@ -2294,15 +2328,17 @@ class Server:
             return
         try:
             user32 = ctypes.windll.user32
+            # ★ 0.5.31: GetKeyState 读的是"调用线程消息队列"的键状态, 本方法在
+            #   RawInput 线程上不是前台线程 → 常读不到按住状态; 改 GetAsyncKeyState
+            _g = user32.GetAsyncKeyState
             mask = 0
-            if user32.GetKeyState(VK_SHIFT) & 0x8000:
+            if _g(VK_SHIFT) & 0x8000:
                 mask |= MODFLAG_SHIFT
-            if user32.GetKeyState(VK_CONTROL) & 0x8000:
+            if _g(VK_CONTROL) & 0x8000:
                 mask |= MODFLAG_CTRL
-            if user32.GetKeyState(VK_MENU) & 0x8000:
+            if _g(VK_MENU) & 0x8000:
                 mask |= MODFLAG_ALT
-            if (user32.GetKeyState(VK_LWIN) | user32.GetKeyState(VK_RWIN)) \
-                    & 0x8000:
+            if (_g(VK_LWIN) | _g(VK_RWIN)) & 0x8000:
                 mask |= MODFLAG_WIN
             ev = InputEvent(EV_MOUSE_MODS, 0, mask, 0, 0, now_us())
             self._input_tx.send(ev)

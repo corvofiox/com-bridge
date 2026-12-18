@@ -237,6 +237,8 @@ class ComBridgeGui:
             return
         # 恢复角色与配置项(不改配置区控件的值, 只用于决定自动启动)
         role = str(cfg.get("role") or "server")
+        if role not in ("server", "agent"):    # ★ 0.5.31: 白名单校验(坏值回落 server)
+            role = "server"
         try:
             self._select_role(role, fire=True)
         except Exception:  # noqa: BLE001
@@ -703,8 +705,13 @@ class ComBridgeGui:
             #                                重建后 first_time=False, 不再回灌日志)
         try:
             self._build()
-        except tk.TclError:
-            pass
+        except Exception as exc:  # noqa: BLE001
+            # ★ 0.5.31: 以前只捕 TclError —— 控件销毁后任何 PIL/字体/ValueError 会让界面
+            #   空着且无日志; 记日志便于排查
+            try:
+                self._put_log(f"!! 重建界面失败: {type(exc).__name__}: {exc}")
+            except Exception:  # noqa: BLE001
+                pass
         # ★ 0.5.28: 销毁后包装对象已置 None → 按名字重新打开(新实例会回灌
         #   backlog); 以前 w.show() 因 w is None 永远不执行, 主题一切换窗口就没了
         for name, vis in was_visible.items():
@@ -899,8 +906,10 @@ class ComBridgeGui:
         #   后才赋值), 启动期间的第二次点击会并行起第二个 Server/Agent 抢端口/钩子。
         # ★ 0.5.30: 同步置的 _pending_kind == "start"(worker 尚未赋值 _pending_role
         #   前)也要挡 —— 否则 700ms 自动重连/托盘重复点会起第二个角色抢端口
+        # ★ 0.5.31: 任何 pending(start/stop)都挡 —— 取消消息被消费前 _pending_role
+        #   可能已被 worker 清成 None, 旧条件会放行第二个启动把状态搞坏
         if (self._role is not None or self._pending_role is not None
-                or self._pending_kind == "start"):
+                or self._pending_kind is not None):
             return
         role_kind = self._role_var.get()
         is_agent = role_kind == "agent"
@@ -969,6 +978,15 @@ class ComBridgeGui:
                 #   这期间用户必须能按停止取消(见 _on_stop / _check_watchdog)。
                 self._pending_role = role
                 role.start()
+                if (getattr(role, "_stop", None) is not None
+                        and role._stop.is_set()):
+                    # ★ 0.5.31: 启动途中点了停止(Server.start 见到 _stop 会提前返回) —
+                    #   这里必须报取消, 否则界面显示运行中但角色已被 stop(僵尸)
+                    try:
+                        role.stop()
+                    except BaseException:  # noqa: BLE001
+                        pass
+                    raise HostWaitCancelled("启动期间被停止")
             except BaseException as exc:  # noqa: BLE001
                 # ★ 取消(等待主电脑期间被停止)不是错误: 用灰色"已取消"
                 #   收尾, 不要吓人的"启动失败: HostWaitCancelled"。
@@ -2128,7 +2146,10 @@ class ComBridgeGui:
                 if isinstance(role, Server):
                     connected = self._role_connected()   # ★ 0.5.29: 别用永不清空的 peer_addr
                     if connected:
-                        head = f"已连接 {role.peer_addr}"
+                        # ★ 0.5.31: accept 已置位但 CAPS 未到 → peer_addr 还是 None
+                        #   (以前显示"已连接 None")
+                        head = (f"已连接 {role.peer_addr}" if role.peer_addr
+                                else "已连接(握手中)")
                     else:
                         head = "等待副电脑接入"
                     extra = ""

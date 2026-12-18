@@ -944,3 +944,59 @@ python -m com_bridge.cli selfcheck
       各 UI DPI 缩放/窗口夹屏、运行中切角色、日志窗口 pending 截断、主题切换保输入、
       提权到另一用户、品牌小尺寸等。
     * 回归锁: tests/test_review_fixes_0_5_30.py(7 项); 全量 1074 passed / 1 skipped / 1 env tray。
+
+73. **0.5.31: 第五轮全量审查(从零重读, 2026-12-18)**。 核对后修:
+    clip_transfer: `_maybe_auto_paste` 有渲染窗口却 `pending_paths() is None`(剪贴板已
+      被 WM_DESTROYCLIPBOARD 清掉) → disarm 不补发(以前当成"探不到"放行, Ctrl+V 会把
+      用户/对端刚换的内容粘进去); collect_sources 重名改名: 点文件(.gitignore)不再产生
+      前导空格的 " (2).gitignore"(接收端 strip 后撞名覆盖), 文件与同名目录前缀冲突时
+      重命名外层目录段(以前 ["a","a/b"] 落盘 FileExistsError 整批失败); push_clipboard
+      等 ACK 改用 `_read_frame_cancellable(deadline, cancel)` —— stop()/cancel 立即
+      生效(以前阻塞最长 300s), 超时与 EOF 区分("等对端确认超时"不再是死代码);
+      pull_files 补 seen_idx 重复头拒绝 + K_DONE 时 cur_fh 检查(与 _handle 同口径);
+      open_shared_read 的 io.open 失败先关 fd。
+    clipboard: FMT_FILES 延迟登记失败整体算失败(以前文本 wrote=True 就返回成功,
+      文件粘不出来还 ACK 成功); 服务端/agent 调 cb.apply(payload, timeout_s=1.5) ——
+      接收端正 WM_RENDERFORMAT 持锁等拉取(最长 1.2s)时对端 push 不再丢。
+    clipboard_sync: 文件分支在 _on_files 前再查 is_owned_by_us()(大目录 collect_sources
+      数秒期间对端 push/用户再复制 → 别把陈旧清单发出去覆盖); start() 先 _stop.clear()。
+    transport: InputReceiver `_flush`/`_push_incoming` 在 stop 后丢弃未交付批(以前超时
+      分支和 recvfrom 后仍注入 down, 释放残留键之后又按下); select 捕获 ValueError
+      (socket 被别线程 close); 三类 run() 建 socket 后复查 _stop 并关闭;
+      BeaconAdvertiser.stop() 取局部 sock(避免 None.close AttributeError);
+      AudioSender 打包失败周期性报告(以前只有前 3 次)。
+    audio: GetMixFormat 的 CoTaskMemFree 改为 try/finally(以前 Initialize 抛错即泄漏
+      —— 上轮的声称没落到代码上)。
+    hook: `_kbd_proc` 拿 _relay_lock 后发现 relay 已被关 → CallNextHookEx 放行(以前
+      落到 return 1 吞掉这次按键); TAG 注入不再喂 PanicCombo(保持判定在 TAG 之前
+      的源码顺序)。
+    cursor: 全屏刹车跳过分支不再置 _shown=True、不调 ShowCursor(TRUE)(每轮 +1 漂移)、
+      不起 timer(起来就被 WM_TIMER 的刹车分支 _do_show 拆掉); 留 _shown=False →
+      下次 hide() 重试。
+    input: WM_INPUT 处理后补调 DefWindowProcW; 绝对鼠标 MOUSE_VIRTUAL_DESKTOP 用虚拟
+      桌面尺寸折算 + 保留小数余量 + 相对事件复位基准。
+    server: start() 入口与各阶段间查 _stop 并回滚; _ensure_input_tx 入口(所有分支)
+      重置 _last_peer_heartbeat; `_send_modifier_snapshot` 改 GetAsyncKeyState(以前
+      GetKeyState 读的是 RawInput 线程队列); `_is_lan_peer` 同 IP 返回 True(同 IP
+      不同端口心跳不再覆盖当前目标); 渲染/采集设备 start 异常记录 stats+日志(不再
+      静默线程死亡)。
+    agent: stop() 加 _stop_once_lock/_stop_done(并发 stop 不再 AttributeError);
+      stop 里 join _input_rx 线程; _resync_loop 握手后查 _stop(不再把新连接挂进已停
+      对象); EV_MOUSE_MODS 注入+记录在同一 _down_guard_lock 内、_release_stuck_inputs
+      清 _snapshot_mods; 交还控制权时释放残留鼠标键(服务端只补键盘 up); 本地回传边
+      只在 EV_MOUSE_MOVE_REL 时判(贴边的点击/滚轮误回传); 采集设备 start 异常记录。
+    gui/tray: `_on_start` 守卫挡任何 _pending_kind(start/stop); start worker 在
+      role.start() 返回后若 role._stop 已置 → 报取消(不再显示运行中但已 stop 的僵尸);
+      摘要 "已连接(握手中)" 替代 "已连接 None"; config.role 白名单; _rebuild_ui 捕
+      所有异常并记日志; 托盘菜单 state != "off" 也显示"停止服务"(等待主电脑时能从
+      托盘取消)。
+    misc: task_exists 0.35s 超时后再试一次 2s; _do_uninstall_admin 查自启状态返回
+      None 时中止卸载(不再静默丢用户开机自启); _RESULT_TIMEOUT_S 25→45s; _result_path
+      用 gettempdir 绝对化; paths._is_writable 删临时文件失败不再判不可写;
+      migrate_from_legacy 写 .legacy_migrated 标记(删新配置后旧配置不再复活);
+      gui_log 快照尾部也过滤截断 UTF-8。
+    * 未改(记录): ClipInbox 多连接共享 last_error/stats、apply 的 png_to_dib 移到
+      开剪贴板前、空目录清单、AudioHeader bit7=0、COM stop 跨线程与 stop 不 join 线程、
+      渲染循环持锁重活、bind_addr/prefer_rate、采样率非 48k 倍数、无 numpy 浮点回退、
+      Card._on_resize 防抖与 UI DPI/夹屏、_post_ui 跨线程 after、日志窗 pending 截断等。
+    * 回归锁: tests/test_review_fixes_0_5_31.py(7 项); 全量 1081 passed/1 skipped/1 env tray。

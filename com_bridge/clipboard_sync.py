@@ -57,6 +57,7 @@ class ClipboardSync:
     # -- 生命周期 ----------------------------------------------------
 
     def start(self) -> None:
+        self._stop.clear()                 # ★ 0.5.31: stop 后重新 start 线程立刻退出的问题
         self._last_seq = cb.sequence_number()
         self._thread = threading.Thread(target=self._run, daemon=True,
                                         name="ClipboardSync")
@@ -198,6 +199,10 @@ class ClipboardSync:
         if not blob:
             if seq is not None:
                 self._last_seq = seq
+            return
+        # ★ 0.5.31: 大目录 collect_sources 可能耗时数秒 —— 期间对端 push(apply)或
+        #   用户又复制 → 别把陈旧清单发出去覆盖对端新内容, 也不提交 seq
+        if cb.is_owned_by_us():
             return
         try:
             self._on_files(blob, entries)

@@ -156,12 +156,15 @@ class BeaconAdvertiser(threading.Thread):
 
     def stop(self) -> None:
         self._stop_ev.set()
-        if self._sock is not None:
+        # ★ 0.5.31: 先取局部引用 —— run() 的 finally 可能同时置 None, 访问
+        #   self._sock.close() 会 None.close() AttributeError
+        s = self._sock
+        self._sock = None
+        if s is not None:
             try:
-                self._sock.close()
+                s.close()
             except OSError:
                 pass
-            self._sock = None
 
 
 class BeaconListener:
@@ -299,7 +302,7 @@ class AudioSender:
             pkt = hdr.pack() + pcm
         except Exception as exc:  # noqa: BLE001  ★ 0.5.29: 不支持的采样率会抛 ValueError
             self.pack_errors = getattr(self, "pack_errors", 0) + 1
-            if self.pack_errors <= 3:
+            if self.pack_errors <= 3 or self.pack_errors % 2000 == 0:
                 print(f"[audio-tx] !! 打包失败(rate={rate} bits={bits} "
                       f"ch={channels}): {exc}", flush=True)
             return
@@ -405,6 +408,13 @@ class AudioReceiver(_BoundThread):
             _bind_exclusive(s, self.port)
             _udp_no_reset(s)
             self._sock = s
+            if self._stop_ev.is_set():      # ★ 0.5.31: 建 socket 期间被 stop → 关了退出
+                try:
+                    s.close()
+                except OSError:
+                    pass
+                self._sock = None
+                return
         s.settimeout(0.5)
         while not self._stop_ev.is_set():
             try:
@@ -731,11 +741,21 @@ class InputReceiver(_BoundThread):
             _bind_exclusive(s, self.port)
             _udp_no_reset(s)
             self._sock = s
+            if self._stop_ev.is_set():      # ★ 0.5.31: 建 socket 期间被 stop → 关了退出
+                try:
+                    s.close()
+                except OSError:
+                    pass
+                self._sock = None
+                return
         s.settimeout(0.5)
         while not self._stop_ev.is_set():
             try:
                 data, addr = s.recvfrom(2048)
             except (socket.timeout, TimeoutError):
+                if self._stop_ev.is_set():
+                    self._pending.clear()
+                    break
                 # ★ 流一停就把攒着的那批交付掉: 否则批尾的最后几条要等到
                 #   **下一条事件**到来才生效(最多迟一个超时 = 0.5s)。
                 self._flush()
@@ -801,6 +821,9 @@ class InputReceiver(_BoundThread):
           改成非阻塞再改回来会在异常路径上留下"永久非阻塞"的隐患
           (那样 recvfrom 会立刻抛 BlockingIOError, 接收线程空转)。
         """
+        if self._stop_ev.is_set():
+            self._pending.clear()
+            return
         self._pending.append(ev)
         s = self._sock
         if s is None:
@@ -808,7 +831,9 @@ class InputReceiver(_BoundThread):
         if len(self._pending) < self.MAX_DRAIN:
             try:
                 ready, _, _ = select.select([s], [], [], 0)
-            except OSError:
+            except (OSError, ValueError):
+                # ★ 0.5.31: 别的线程 close 后 select 会抛 ValueError(非法 fd), 以前
+                #   未捕获 → 穿透杀死接收线程并丢整批
                 ready = []
             if ready:
                 return          # 还有积压: 攒着, 下次进来接着攒
@@ -816,6 +841,11 @@ class InputReceiver(_BoundThread):
 
     def _flush(self) -> None:
         """把攒下的一批事件合并后交付(见 coalesce_moves)。"""
+        if self._stop_ev.is_set():
+            # ★ 0.5.31: 已停止 → 丢弃未交付批。停止流程已先释放残留键, 再在这里
+            #   注入 KEY_DOWN/按下事件就没人释放了(卡键)
+            self._pending.clear()
+            return
         if not self._pending:
             return
         batch = self._pending
@@ -1191,6 +1221,13 @@ class ControlServer(_BoundThread):
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             _bind_exclusive(s, self.port)
             self._sock = s
+            if self._stop_ev.is_set():      # ★ 0.5.31: 建 socket 期间被 stop → 关了退出
+                try:
+                    s.close()
+                except OSError:
+                    pass
+                self._sock = None
+                return
         s.listen(1)
         s.settimeout(0.5)
         while not self._stop_ev.is_set():

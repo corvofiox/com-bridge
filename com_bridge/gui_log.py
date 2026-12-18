@@ -84,8 +84,10 @@ def snapshot_and_truncate(path: str, keep: int = KEEP_SNAPSHOTS,
                 nl = data.find(b"\n")
                 if 0 <= nl < len(data) - 1:
                     data = data[nl + 1:]
-                else:
-                    data = data.decode("utf-8", errors="ignore").encode("utf-8")
+            if data:
+                # ★ 0.5.31: 尾部也可能是被强杀时截断的多字节字符 —— 统一过滤非法序列,
+                #   保证快照严格 utf-8 可解
+                data = data.decode("utf-8", errors="ignore").encode("utf-8")
     except OSError:
         return 0
     # 旧快照顺移: .(keep-1) -> .keep, ..., .1 -> .2 (最老的丢掉)

@@ -287,6 +287,8 @@ class Agent:
         #   (b) 心跳超时(对端疑似失联)。
         #   键: (vk, extended); 鼠标: 1..5。value 记 down 时的时间戳(诊断用)。
         self._down_keys: dict[tuple[int, bool], float] = {}
+        self._stop_once_lock = threading.Lock()   # ★ 0.5.31: stop() 可重入保护
+        self._stop_done = False
         # ★ 0.5.30: 由 EV_MOUSE_MODS 快照按下的修饰键 —— 下次快照对应位清零时必须
         #   松开(以前只按下不松开, Shift/Ctrl 永远卡在副机直到重连)
         self._snapshot_mods: set = set()
@@ -678,7 +680,12 @@ class Agent:
     def _capture_loop(self) -> None:
         assert self._cap is not None and self._audio_tx is not None
         cap = self._cap
-        cap.start()          # 必须在本线程调用(COM 线程亲和)
+        try:
+            cap.start()      # 必须在本线程调用(COM 线程亲和)
+        except Exception as exc:  # noqa: BLE001  ★ 0.5.31: 别让线程静默死亡
+            self.stats["audio_start_error"] = f"{type(exc).__name__}: {exc}"
+            print(f"[agent] !! 采集设备启动失败: {exc}", flush=True)
+            return
         # ★ 采集线程提权(见 clock.raise_audio_thread_priority 的说明)
         from .clock import raise_audio_thread_priority
         print(f"[agent] 采集线程优先级: {raise_audio_thread_priority()}",
@@ -1088,6 +1095,13 @@ class Agent:
                 d = virtual_desktop()
                 ctrl.send_shape(d.left, d.top, d.width, d.height)
                 self._server_shape = ctrl.recv_shape()
+                if self._stop.is_set():
+                    # ★ 0.5.31: 握手期间已 stop → 别把新连接挂上去(无人再关它)
+                    try:
+                        ctrl.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    break
                 self._control = ctrl
                 # ★ 按键卡死防护: 重连成功即释放残留按键。
                 #   断线期间丢失的 key-up 无法追回, 干净起步(照搬 Deskflow
@@ -1198,17 +1212,21 @@ class Agent:
                                  (MODFLAG_WIN, VK_LWIN)):
                     if mask & flag:
                         if not (user32.GetKeyState(vk) & 0x8000):
-                            InputInjector.key(vk, 0, True)
-                            injected.append(vk)
-                            self._snapshot_mods.add(vk)
+                            # ★ 0.5.31: 注入 + 记录必须在同一把锁内 —— 否则
+                            #   _release_stuck_inputs 可能插在注入与记录之间, 之后又把
+                            #   down 记进表 → 修饰键再次卡住
                             with self._down_guard_lock:
+                                self._snapshot_mods.add(vk)
+                                InputInjector.key(vk, 0, True)
+                                injected.append(vk)
                                 self._down_keys[(vk, False)] = time.monotonic()
                     elif vk in self._snapshot_mods:
-                        self._snapshot_mods.discard(vk)
-                        InputInjector.key(vk, 0, False)
-                        released.append(vk)
                         with self._down_guard_lock:
-                            self._down_keys.pop((vk, False), None)
+                            if vk in self._snapshot_mods:
+                                self._snapshot_mods.discard(vk)
+                                InputInjector.key(vk, 0, False)
+                                released.append(vk)
+                                self._down_keys.pop((vk, False), None)
                 if injected or released:
                     print(f"[agent] 同步主电脑修饰键快照: down={injected} "
                           f"up={released}", flush=True)
@@ -1287,6 +1305,7 @@ class Agent:
                             self._returned = True
                             self._returned_mono = time.monotonic()
                             self._host_has_control = True
+                            self._release_held_mouse_buttons("离开回传边")
                             print("[agent] 光标离开回传边 -> 交回主电脑控制权",
                                   flush=True)
                             # ★ 控制权回到主机: 隐藏本机光标
@@ -1374,6 +1393,7 @@ class Agent:
             buttons = list(self._down_buttons.keys())
             self._down_keys.clear()
             self._down_buttons.clear()
+            self._snapshot_mods.clear()     # ★ 0.5.31: 别名表也要清, 否则状态不一致
         if not keys and not buttons:
             return
         try:
@@ -1387,6 +1407,23 @@ class Agent:
             pass
         print(f"[agent] 释放残留按键 ({reason}): "
               f"键={len(keys)} 鼠标键={len(buttons)}", flush=True)
+
+    def _release_held_mouse_buttons(self, reason: str) -> None:
+        """★ 0.5.31: 交还控制权时把仍记为按下的鼠标键补发 up —— 服务端 set_relay(False)
+        只对键盘补 KEY_UP, 鼠标键没有; 回程后物理 button-up 被门槛丢弃, '_down_buttons'
+        残留 → 副机该键一直按下(拖拽/选中异常)直到重连。"""
+        with self._down_guard_lock:
+            buttons = list(self._down_buttons.keys())
+            if not buttons:
+                return
+            self._down_buttons.clear()
+        try:
+            for code in buttons:
+                InputInjector.button(code, False)
+        except OSError:
+            pass
+        print(f"[agent] 交还控制权, 释放残留鼠标键 ({reason}): {buttons}",
+              flush=True)
 
     def _diag_near(self) -> bool:
         """光标是否在回传边附近(诊断只在附近才记录, 避免刷爆日志)。"""
@@ -1726,6 +1763,10 @@ class Agent:
                       f"(控制权在主电脑, 不能让本机漂移驱动主机光标)"
                       f" 最近 dx={ev.a} dy={ev.b}", flush=True)
             return
+        if ev.type != EV_MOUSE_MOVE_REL and not self._return_edge.is_outside:
+            # ★ 0.5.31: 只有位移才谈"拖到边界" —— 本机接物理鼠标时光标贴边的点击/
+            #   滚轮(未穿越)不能调 _return_edge.update() 误判成回传
+            return
         side = self._return_edge.side
         if ev.type == EV_MOUSE_MOVE_REL:
             toward_host = (
@@ -1752,6 +1793,7 @@ class Agent:
             # ★ 0.5.29: 本地返回路径也置位(之前只有 UDP 路径置) —— 否则回程后
             #   本地指针漂移仍会驱动主机光标(正是 1641 行注释描述的"对拉")
             self._host_has_control = True
+            self._release_held_mouse_buttons("本地拖回")
             print("[agent] 光标拖回主电脑 -> 回传输入", flush=True)
         # 主电脑的光标已被它自己的钩子冻住(不再随物理鼠标移动), 收到这里的
         # 相对移动后会自然往屏内推; 在本机做绝对定位既无必要也会干扰本机
@@ -1851,7 +1893,7 @@ class Agent:
         from . import clipboard as cb
         if not payload:
             return
-        ok = cb.apply(payload)
+        ok = cb.apply(payload, timeout_s=1.5)   # ★ 0.5.31: 接收端可能正在 WM_RENDERFORMAT 持锁等拉取(最长 1.2s)
         # ★ 0.5.30: 登记挪到 apply 之后(以前记的是写入前的 seq, 自写兜底失效)
         if ok and self._clip_sync is not None:
             try:
@@ -1905,6 +1947,12 @@ class Agent:
             print(f"[agent] 取消静音失败: {exc}", flush=True)
 
     def stop(self) -> None:
+        # ★ 0.5.31: 并发 stop(GUI stopper 线程 + start() 里的 _abort_if_stopped)
+        #   会让后到者读到已被置 None 的属性抛 AttributeError, 停止流程半途而废
+        with self._stop_once_lock:
+            if self._stop_done:
+                return
+            self._stop_done = True
         self._stop.set()
         self._lat_stop.set()
         # ★ 0.5.30: 先停输入接收再 join/释放残留键 —— 否则 join(最多 2s/线程)期间
@@ -1913,6 +1961,7 @@ class Agent:
         if self._input_rx is not None:
             try:
                 self._input_rx.stop()
+                self._input_rx.join(timeout=1.0)   # ★ 0.5.31: 等它线程真退出(见下)
             except Exception:  # noqa: BLE001
                 pass
         disable_high_res_timer()

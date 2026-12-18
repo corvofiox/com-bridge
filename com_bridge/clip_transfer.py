@@ -166,6 +166,18 @@ def collect_sources(paths: list[str]) -> tuple[list[dict], int, list[str]]:
     warnings: list[str] = []
     seen: set[str] = set()
 
+    def _collides(cand: str) -> bool:
+        """重名 或 前缀冲突(一个名字是另一个的父目录) → True。
+        ★ 0.5.31: 复制同名文件 a 与同名目录 a(含 a/b) → 清单 ["a","a/b"] 接收端
+          pull_files 先写文件 a 再 makedirs(a) → FileExistsError 整批失败。"""
+        ln = cand.lower()
+        if ln in seen:
+            return True
+        for s_ in seen:
+            if ln.startswith(s_ + "/") or s_.startswith(ln + "/"):
+                return True
+        return False
+
     def add(rel: str, src: str, size: int) -> None:
         nonlocal total
         name = sanitize_relpath(rel)
@@ -174,13 +186,31 @@ def collect_sources(paths: list[str]) -> tuple[list[dict], int, list[str]]:
             return
         base = name
         i = 2
-        while name.lower() in seen:
-            # ★ 0.5.27: 只对最后一段文件名加 " (i)", 不能把目录里的点当扩展名
-            dp, _, fn = base.rpartition("/")
-            stem, dot, ext = fn.rpartition(".")
-            newfn = f"{stem} ({i}).{ext}" if dot else f"{fn} ({i})"
-            name = f"{dp}/{newfn}" if dp else newfn
+        while _collides(name):
+            ln = name.lower()
+            # 前缀冲突(新名字是已有目录的子路径 / 已有名字是本目录的前缀) → 重命名
+            # 最外层目录段; 否则按文件名加后缀
+            prefix_conflict = any(
+                ((ln.startswith(s_ + "/") or s_.startswith(ln + "/"))
+                 and ln != s_) for s_ in seen)
+            if "/" in name and prefix_conflict:
+                head, _, rest = base.partition("/")
+                name = f"{head} ({i})/{rest}"
+            else:
+                # ★ 0.5.27: 只对最后一段文件名加 " (i)", 不能把目录里的点当扩展名
+                dp, _, fn = base.rpartition("/")
+                stem, dot, ext = fn.rpartition(".")
+                if dot and stem:
+                    newfn = f"{stem} ({i}).{ext}"
+                else:
+                    # ★ 0.5.31: 点文件(.gitignore/.env)没有 stem —— 产生 " (2).gitignore"
+                    #   (前导空格)接收端 sanitize_name 会把它 strip 成另一个名字撞车
+                    newfn = f"{fn} ({i})"
+                name = f"{dp}/{newfn}" if dp else newfn
             i += 1
+            if i > 10000:
+                warnings.append(f"重名过多: {rel!r}")
+                return
         seen.add(name.lower())
         entries.append({"name": name, "size": int(size), "src": src})
         total += int(size)
@@ -247,6 +277,46 @@ def read_frame(sock: socket.socket) -> tuple[int, bytes] | None:
     if body is None:
         return None
     return kind, body
+
+
+def _read_frame_cancellable(sock: socket.socket, deadline: float,
+                            cancel) -> tuple:
+    """★ 0.5.31: 可取消 + 有截止时间的读一帧 —— 以前 push_clipboard 等 ACK 用
+    read_frame + 300s 阻塞 timeout, stop()/cancel 完全不生效(要卡 5 分钟)。
+    返回 ("frame", (kind, payload)) / ("timeout", None) / ("cancel", None) /
+    ("eof", None)。超时/取消时**不丢**已收的字节(本函数自己攒完整帧)。"""
+    def _recv_into(need: int, cur: bytearray) -> str:
+        while len(cur) < need:
+            if cancel is not None and cancel.is_set():
+                return "cancel"
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return "timeout"
+            sock.settimeout(min(0.5, rem))
+            try:
+                chunk = sock.recv(min(CHUNK, need - len(cur)))
+            except (socket.timeout, TimeoutError):
+                continue
+            except OSError:
+                return "eof"
+            if not chunk:
+                return "eof"
+            cur += chunk
+        return "ok"
+
+    head = bytearray()
+    st = _recv_into(HDR.size, head)
+    if st != "ok":
+        return (st, None)
+    magic, kind, n = HDR.unpack(bytes(head))
+    if magic != MAGIC or n > CHUNK + 4096:
+        return ("eof", None)
+    body = bytearray()
+    if n:
+        st = _recv_into(n, body)
+        if st != "ok":
+            return (st, None)
+    return ("frame", (kind, bytes(body)))
 
 
 def _recv_exact(sock: socket.socket, n: int) -> bytes | None:
@@ -675,9 +745,17 @@ def _maybe_auto_paste(batch_dir: str | None = None) -> None:
                          and not st.get("cancel") and not st.get("rendered"))
             want = {str(x) for x in (st.get("paths") or ())} if st else set()
         cur = cb.pending_paths()
-        # 剪贴板上还挂着但换成了别的路径 → 别补发; 探不到(cur 空, 如无渲染窗)
-        # 时保持旧行为(清空/替换路径另由 _on_files_cleared 负责 disarm)
-        if not alive or (cur and {str(x) for x in cur} != want):
+        # ★ 0.5.31: 有渲染窗口却已拿不到挂着的路径 = 剪贴板已被清/换掉(WM_DESTROYCLIPBOARD
+        #   清了 _render_pending) → 不能补发 Ctrl+V(会粘成别的内容)。只有根本没有
+        #   渲染窗口(测试环境)时 cur=None 才按"探不到"放行
+        if cur is None:
+            if getattr(cb, "_render_hwnd", None):
+                _disarm_autopaste()
+                return
+        elif not cur or {str(x) for x in cur} != want:
+            _disarm_autopaste()
+            return
+        if not alive:
             _disarm_autopaste()
             return
     _disarm_autopaste()
@@ -1034,6 +1112,7 @@ def pull_files(host: str, port: int, fid: str, manifest: list,
     cur_left = 0
     cur_idx = -1
     done_idx: set = set()          # 0.5.28: 收完的清单下标(重复 FILE_END 不重复计)
+    seen_idx: set = set()          # ★ 0.5.31: 收到过 FILE_START 的下标(拒重复头)
     finished = 0                   # 完整收完(见过的 K_FILE_END)的文件数
     err = ""
     ok = False
@@ -1058,6 +1137,11 @@ def pull_files(host: str, port: int, fid: str, manifest: list,
                 if idx >= len(manifest):
                     err = "文件帧头部非法"
                     break
+                if idx in seen_idx:
+                    # ★ 0.5.31: 与 _handle 同口径 —— 重复头会 open("wb") 截断已收文件
+                    err = "重复的文件头"
+                    break
+                seen_idx.add(idx)
                 _want = int(manifest[idx].get("size", 0) or 0)
                 if int(size) != _want:
                     # ★ 0.5.28: 帧内长度必须与清单声明一致
@@ -1107,6 +1191,10 @@ def pull_files(host: str, port: int, fid: str, manifest: list,
                 done_idx.add(cur_idx)
                 finished = len(done_idx)
             elif kind == K_DONE:
+                if cur_fh is not None:
+                    # ★ 0.5.31: K_DONE 时还开着句柄 = 半截文件, 与 _handle 同口径
+                    err = "文件帧未结束"
+                    break
                 if finished < len(manifest):
                     err = f"文件不完整(只收到 {finished}/{len(manifest)})"
                     break
@@ -1771,7 +1859,16 @@ def open_shared_read(path: str):
             # ★ 0.5.27: 接管失败 → 自己 CloseHandle, 别漏句柄
             k32.CloseHandle(h)
             return open(path, "rb")
-        return io.open(fd, "rb", closefd=True)
+        try:
+            return io.open(fd, "rb", closefd=True)
+        except Exception:  # noqa: BLE001
+            # ★ 0.5.31: io.open 失败要把 fd 关掉(否则落到外层 except 回退普通 open 时
+            #   fd 永远泄漏)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            return open(path, "rb")
     except Exception:  # noqa: BLE001
         return open(path, "rb")
 
@@ -1863,12 +1960,14 @@ def push_clipboard(host: str, port: int, blob: bytes,
             send_frame(sock, K_FILE_END)
         send_frame(sock, K_DONE)
         _tick()                            # 100%: 让界面停在"已发完, 等确认"
-        try:
-            sock.settimeout(timeout)
-            fr = read_frame(sock)
-        except (socket.timeout, TimeoutError):
+        # ★ 0.5.31: 等 ACK 期间也要响应 cancel(停止服务/换 host) 与真正的超时区分
+        _st, fr = _read_frame_cancellable(sock, time.monotonic() + timeout,
+                                          cancel)
+        if _st == "cancel":
+            return False, sent, "已取消"
+        if _st == "timeout":
             return False, sent, "等对端确认超时"
-        if fr is None or fr[0] != K_ACK:
+        if _st != "frame" or fr is None or fr[0] != K_ACK:
             return False, sent, "对端没有确认"
         ok = bool(fr[1][:1]) and fr[1][:1] == b"\x01"
         msg = fr[1][1:].decode("utf-8", errors="replace") or (

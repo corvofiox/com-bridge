@@ -780,18 +780,16 @@ class CursorHider:
             # 所以这里连试都不试, 也不去压光标可见性: 本轮以"光标可见"运行,
             # 只保证 hider 窗口存在且已置顶, 其余交给上层。
             self._captured = False
-            self._counter_after_hide = _set_cursor_visibility(True)
+            # ★ 0.5.31: 跳过分支**不调** ShowCursor(TRUE)(每轮净 +1 漂移抵消之后隐藏)、
+            #   **不置** _shown=True(否则本轮后续 hide() 直接早退, hidden 谎报 True,
+            #   且 timer 起来后又被 WM_TIMER 的刹车分支立即 _do_show 拆掉=死循环)
+            #   留 _shown=False → 下一次 hide()(下次穿越)会重试
+            self._counter_after_hide = None
             self._is_foreground = False
             self._activated = False
             self._hide_mono = time.monotonic()
             self._physical_streak = 0
-            self._shown = True
-            # ★ 0.5.29: 跳过分支也要起保活定时器 —— 否则全屏窗口关掉/退出后本轮
-            #   再也不会隐藏, hidden 属性还谎报 True
-            user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t,
-                                        wintypes.UINT, ctypes.c_void_p]
-            user32.SetTimer.restype = ctypes.c_size_t
-            user32.SetTimer(self._hwnd, KEEPALIVE_TIMER_ID, KEEPALIVE_MS, None)
+            self._shown = False
             return
         # 诊断: 完整隐藏流程执行次数(幂等提前返回的那条路不计入)
         self._hide_exec = getattr(self, "_hide_exec", 0) + 1
