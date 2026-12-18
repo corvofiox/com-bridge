@@ -864,3 +864,28 @@ python -m com_bridge.cli selfcheck
 | `verify_placement.py` | 跨屏位置控制: 进入点在正确边缘、比例映射、整机桌面基准 |
 | `verify_crossing_flow.py` | 双屏端到端场景: 进入定位→双屏移动→拉回→回传 |
 | `verify_mapping.py` / `verify_side_exit.py` / `verify_holepunch.py` / `verify_handshake.py` | 比例映射 / 穿越退出 / 打洞 / 双端握手 |
+
+71. **0.5.29: 第三轮全量审查(从零通读, 不看 diff; 2026-12-18)**。
+    * 6 个子代理各自从第 1 行完整通读一份模块分区(不携带前两轮上下文), 回报 ~60 条;
+      核对后修可确认/可安全落地的一批(详见 RELEASE_v0.5.29.md): 剪贴板自写宽限期只忽略
+      自身 seq、`_send_files`/`sample()` 终态提交 seq(止 4Hz 重读)、`sanitize_name` 保前导点、
+      `_try_swallow_paste` 原子化、自动补发前校验批次/剪贴板、K_DONE/FILE_END/size/重复头校验、
+      取消路径 rmtree 重试、batch_dir 唯一名、Outbox 异常不杀线程; hook 逃生键 clear 顺序、
+      KEY_EXTENDED 补发、键盘探针独立计数、_thread_id 发布顺序; input 初始化失败清理/停止事件/
+      RawInput 注册-注销同锁; cursor HWND 原型/刹车即 _do_show/跳过分支起保活/幂等 show; audio
+      push 帧对齐截断/resample reshape 防线/read·write 异常不丢 pending·先 ReleaseBuffer/声道+整帧校验/
+      CoTaskMemFree/ratio 防呆/pop_any 清重采样残留; transport UDP 去掉 SIO_UDP_CONNRESET、
+      accept/recv 瞬时 OSError 不再杀线程、AudioSender.pack 异常、BeaconListener 跳过无关报文、
+      _serve 握手余量先处理; server 控制权竞态复查、_ensure_clipboard 加锁、stop 顺序、caps 类型、
+      _start_mono 以 start() 为准、_on_peer_audio 声道/对齐校验; agent 握手后取消检查、重连双等待
+      (10s→5s)、discover 端口、tone 帧计数、诊断单位、本地回传置 _host_has_control; gui 看门狗
+      stop 分支清 _pending_role/取消态不进等待分支/托盘失败丢弃/提权前释放单实例互斥量/连接态统一
+      _role_connected/次要窗口焦点宽限/_fmt_num OverflowError/_side_seg 拼写/管理员开关 try;
+      update_check 版本回退解析与时钟回拨; JitterBufferController PI 方向; elevated 源码计划任务
+      WorkingDirectory; gui_log 环境变量兜底/幂等/单次取时间; paths mkstemp; config.load 加锁;
+      uidpi nan; single_instance HWND 原型。
+    * 明确不改(记录): Resampler 排空忽略 max_out 是 0.5.22 起的既定设计(有 test_resampler_backlog
+      锁定, 改回会打破 carry 语义) → 回退; CF_HTML 偏移重算、MAX_TEXT LF/CRLF 口径、DIB V4/V5、
+      修饰键快照松开、主题切换保留未保存输入、托盘等待态菜单、提权父超时等留待后续。
+    * 回归锁: tests/test_review_fixes_0_5_29.py(6 项) + 更新 test_bugfix_three(源码检查走
+      _init_and_loop)/test_clipboard_sync(接线检查走 unlocked)。全量 1067 passed / 1 skipped / 1 环境性 tray。

@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import os
 import struct
 import threading
 import time
@@ -239,7 +240,8 @@ def _set_clip_fmt(fmt: int, h: int) -> bool:
 # --- 采样 -------------------------------------------------------------
 
 def sample() -> dict | None:
-    """读取当前剪贴板内容。返回 {fmt: bytes} 或 None(空/不支持)。
+    """读取当前剪贴板内容。返回 {fmt: bytes} / {} (已打开但无支持格式) /
+    None(剪贴板打不开=被别的程序占用, 可重试)。
 
     优先级: 有文件(CF_HDROP) 就只取文件 —— 复制文件时剪贴板里往往还有
     文本/路径, 混发会让对端既写文件又改文本剪贴板。
@@ -286,7 +288,7 @@ def sample() -> dict | None:
             dib = _read_dib_locked()
             if dib:
                 out[FMT_BITMAP] = dib
-        return out or None
+        return out
     finally:
         _close_clipboard()
 
@@ -463,7 +465,13 @@ def unpack_file_manifest(raw: bytes) -> dict:
             name = str(f.get("name", ""))
             if not name:
                 continue
-            out.append({"name": name, "size": int(f.get("size", 0) or 0)})
+            try:
+                sz = int(f.get("size", 0) or 0)
+            except (TypeError, ValueError):
+                sz = 0
+            if sz < 0:                     # ★ 0.5.29: 负 size 会绕过总量上限校验
+                sz = 0
+            out.append({"name": name, "size": sz})
         return {"files": out, "total": sum(f["size"] for f in out),
                 "id": str(doc.get("id") or "")}
     except Exception:  # noqa: BLE001
@@ -865,6 +873,13 @@ def _set_hdrop_deferred_locked(paths: list[str]) -> bool:
         except Exception:  # noqa: BLE001
             pass
         _render_pending = None
+    # ★ 0.5.29: lazy 批次的路径此刻还不存在 —— 退回"立即写入"只会让用户粘贴到
+    #   不存在的路径(永远不触发拉取)。有任一缺失就当延迟登记失败(返回 False)
+    try:
+        if paths and not all(os.path.exists(p) for p in paths):
+            return False
+    except OSError:
+        return False
     return _set_hdrop_locked(paths)
 
 

@@ -109,7 +109,7 @@ def _fmt_num(v) -> str:
     """
     try:
         f = float(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return str(v)
     if not math.isfinite(f):           # ★ 0.5.23: nan/inf 不能 int() 崩掉界面构建
         return str(v)
@@ -264,10 +264,12 @@ class ComBridgeGui:
                 # ★ 必须走 _fmt_num: 直接 str(60.0) 会让输入框显示 "60.0"
                 self._jitter_var.set(_fmt_num(cfg["jitter_ms"]))
             if cfg.get("side") and getattr(self, "_side_var", None):
-                self._side_var.set(str(cfg["side"]))
-                grp = getattr(self, "_side_group", None)
-                if grp is not None and str(cfg["side"]) in SIDES:
-                    grp.set_value(str(cfg["side"]))
+                _sd = str(cfg["side"])
+                if _sd in SIDES:            # ★ 0.5.29: 非法 side 别传给 Server()
+                    self._side_var.set(_sd)
+                    seg = getattr(self, "_side_seg", None)  # 以前写错成 _side_group
+                    if seg is not None:
+                        seg.set_value(_sd)
         except Exception:  # noqa: BLE001
             pass
         self._put_log("[gui] 上次为运行状态 -> 自动重连…")
@@ -1004,6 +1006,10 @@ class ComBridgeGui:
                     role.stop()
                 except BaseException:  # noqa: BLE001
                     pass
+                # ★ 0.5.29: 若 worker 已把该 role 写进 _pending_role(在守护复位之后),
+                #   清掉它 —— 否则启动按钮被守卫永久拦截
+                if self._pending_role is role:
+                    self._pending_role = None
                 return
             self._pending_role = None
             self._role = role
@@ -1209,9 +1215,19 @@ class ComBridgeGui:
           (监控已经跳过最小化窗口)。
         """
         try:
-            if not self.root.winfo_viewable():
-                return
-            if self.root.state() == "iconic":
+            vis = bool(self.root.winfo_viewable()) and self.root.state() != "iconic"
+            if not vis:
+                # ★ 0.5.29: 主窗口收起到托盘时, 从托盘打开的状态/日志窗口也算"我们的窗口"
+                #   —— 以前 winfo_viewable()=False 直接 return, 700ms 内焦点就被踢走
+                for nm in ("_status_win", "_log_win"):
+                    w = getattr(self, nm, None)
+                    try:
+                        if w is not None and getattr(w, "visible", False):
+                            vis = True
+                            break
+                    except Exception:  # noqa: BLE001
+                        pass
+            if not vis:
                 return
             self._grant_focus_grace()
         except Exception:  # noqa: BLE001
@@ -1483,8 +1499,8 @@ class ComBridgeGui:
             pass
 
         def worker() -> None:
-            from . import elevated
             try:
+                from . import elevated
                 ok, msg = elevated.request_elevated(
                     "install" if want_on else "uninstall")
             except Exception as exc:        # noqa: BLE001
@@ -1716,7 +1732,9 @@ class ComBridgeGui:
         #   "副机自启后如果主机启动慢, 它会直接报错, 这不是预期行为")。
         #   这里把计时基准往后挪 = 视为"仍在正常推进", 并把停止按钮变成
         #   可用的"取消", 让用户随时能退出等待。
-        wait = self._waiting_for_host()
+        # ★ 0.5.29: 取消中(_pending_kind="stop")不能走"等待"分支 —— 否则状态被改回
+        #   "等待主电脑"、计时基准不断重置, 停止超时保护永远不触发
+        wait = self._waiting_for_host() if self._pending_kind == "start" else None
         if wait is not None:
             _phase, elapsed, attempts = wait
             self._pending_since = now_us() / 1e6
@@ -1776,11 +1794,18 @@ class ComBridgeGui:
                                  daemon=True, name="RoleTimeoutStop").start()
         else:
             # ★ 0.5.27: 同理清掉 _role(否则 _on_start 见 _role is not None 直接拦)
+            # ★ 0.5.29: 等待主电脑时点停止 → _pending_role 还在(只有 _role 为 None),
+            #   以前清不到它 → _on_start 守卫永久拦截, 启动按钮失效
+            old_p = self._pending_role
+            self._pending_role = None
             self._role = None
             self._role_thread = None
             self._stop_thread = None
             self._start_btn.set_enabled(True)
             self._stop_btn.set_enabled(False)
+            if old_p is not None:
+                threading.Thread(target=self._quiet_stop, args=(old_p,),
+                                 daemon=True, name="RoleTimeoutStop").start()
 
     @staticmethod
     def _quiet_stop(role) -> None:
@@ -1802,7 +1827,7 @@ class ComBridgeGui:
         if role is None:
             return out
         if isinstance(role, Server):
-            peer_connected = bool(role.peer_addr)
+            peer_connected = self._role_connected()   # ★ 0.5.29: 与托盘同口径
             out["connection"] = (
                 f"已连接副电脑: {'是' if peer_connected else '否'}"
                 + (f" ({role.peer_addr})" if role.peer_addr else ""),
@@ -2075,7 +2100,7 @@ class ComBridgeGui:
                 #   "已连接 X（音频缓冲 93 ms）" —— 是这条连接的属性,
                 #   而不是与"已连接"并列的另一项指标(用 · 分隔会读成并列)。
                 if isinstance(role, Server):
-                    connected = bool(role.peer_addr)
+                    connected = self._role_connected()   # ★ 0.5.29: 别用永不清空的 peer_addr
                     if connected:
                         head = f"已连接 {role.peer_addr}"
                     else:
@@ -2178,6 +2203,14 @@ class ComBridgeGui:
                 gui_log.write_line(msg)
             except Exception:  # noqa: BLE001
                 pass
+            if not good:
+                # ★ 0.5.29: 图标没真正加进托盘 → 丢掉托盘对象(点 X 会退化为真关闭),
+                #   否则窗口藏起来又没图标可点, 用户只能杀进程
+                try:
+                    self._tray.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._tray = None
         except Exception as exc:  # noqa: BLE001
             self._tray = None
             self._put_log(f"!! 托盘创建失败: {exc}")
@@ -2233,7 +2266,9 @@ class ComBridgeGui:
           时才清 was_running(见 _on_stop)。
         """
         self._closing = True
-        role = self._role
+        # ★ 0.5.29: 等待主电脑/启动中退出时 _role 为 None、对象在 _pending_role 里
+        role = self._role or self._pending_role
+        self._pending_role = None
         if role is not None:
             try:
                 role.stop()
@@ -2361,6 +2396,12 @@ def main() -> int:
                         from . import gui_log
                         gui_log.write_line(
                             "[gui] 管理员权限已开启 -> 以管理员身份重新启动")
+                    except Exception:  # noqa: BLE001
+                        pass
+                    # ★ 0.5.29: 先释放单实例互斥量 —— 否则提权新进程在父进程退出前
+                    #   抢不到互斥量(notify_existing 又找不到还没建的窗口)→ 两边都退
+                    try:
+                        single_instance.release()
                     except Exception:  # noqa: BLE001
                         pass
                     return 0

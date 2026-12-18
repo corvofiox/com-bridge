@@ -44,6 +44,7 @@ import shutil
 import socket
 import struct
 import threading
+import uuid
 import time
 from ctypes import wintypes
 
@@ -100,8 +101,10 @@ def sanitize_name(raw: str) -> str:
     #   ntpath.join(batch_dir, "C:evil.txt") 会直接返回 "C:evil.txt"(逃出接收目录!);
     #   "foo:bar" 还会写 NTFS 备用数据流。结尾空格 Windows 也不允许。
     s = "".join(ch for ch in s if ch.isprintable() and ch not in _BAD_CHARS)
-    s = s.strip().strip(".").rstrip(" ")
-    if not s:
+    # ★ 0.5.29: 只去**结尾**的点和空格(Windows 不允许结尾点/空格); 前导点是合法的
+    #   —— .gitignore/.env/.ssh 之前被剥成 gitignore/env/ssh, 语义被改
+    s = s.strip().rstrip(" .")
+    if not s or not s.strip("."):
         return ""
     stem, dot, ext = s.partition(".")
     if stem.upper() in _RESERVED:
@@ -437,6 +440,7 @@ def _on_files_cleared(paths=None) -> None:
     for batch_dir, st in _find_by_paths(paths or []):
         if st.get("rendered"):
             continue
+        _disarm_autopaste(batch_dir)      # ★ 0.5.29: 剪贴板换掉了, 别还补发 Ctrl+V
         _delete_batch(batch_dir)
 
 
@@ -510,6 +514,8 @@ _last_rclick = 0.0
 _last_lclick = 0.0
 _last_vpaste = 0.0
 _rclick_started = False
+# ★ 0.5.29: 右键按下那一刻左键是否已经按着(拖动/长按中的左键不是"点粘贴")
+_rclick_lb_down = False
 # 本进程注入(转发的键鼠)当前按住的键 vk 集合 —— 见 note_injected_key
 _inj_down: set = set()
 _INJ_LOCK = threading.Lock()
@@ -529,6 +535,7 @@ def note_injected_mouse(code: int, down: bool) -> None:
     t = time.monotonic()
     if int(code) == 2:          # 右键
         _last_rclick = t
+        globals()["_rclick_lb_down"] = False   # 注入路径不知道本地左键态
     elif int(code) == 1:        # 左键
         _last_lclick = t
 
@@ -563,21 +570,40 @@ def _try_swallow_paste(via: str) -> bool:
       挑第一个 —— 以前可能拉到上一批的旧清单; 已经拉失败(failed)的批次也
       不再吞键(否则用户按 Ctrl+V 永远没反应)。
     """
-    batch_dir = None
     cur_paths = cb.pending_paths()
-    if cur_paths:
-        for bd, st in _find_by_paths(cur_paths):
-            if (st.get("lazy") and not st.get("fetched")
-                    and not st.get("failed") and not st.get("cancel")):
-                batch_dir = bd
-                break
+    if not cur_paths:
+        return False
+    targets = {str(p) for p in cur_paths}
+    batch_dir = None
+    start_thread = False
+    # ★ 0.5.29: "检查状态 → 置 pulling → 起线程"必须在同一把锁里完成 —— 以前分
+    #   两步, 之间后台线程可能刚好拉完/批次被清 → 键被吞了却没人补发
+    with _PENDING_LOCK:
+        for bd, st in _PENDING.items():
+            try:
+                if ({str(p) for p in (st.get("paths") or ())} != targets
+                        or not st.get("lazy") or st.get("fetched")
+                        or st.get("failed") or st.get("cancel")):
+                    continue
+            except Exception:  # noqa: BLE001
+                continue
+            batch_dir = bd
+            if not st.get("pulling"):
+                st["pulling"] = True
+                st["failed"] = False
+                st["cancel"] = False
+                st.setdefault("cancel_ev", threading.Event()).clear()
+                start_thread = True
+            break
     if batch_dir is None:
         # ★ 0.5.28: 不再全表兜底扫描 —— 剪贴板已不是那批时乱吞 Ctrl+V(被吞的
         #   批次可能已取消/在删, 不会补发); 只认当前剪贴板挂着的批次
         return False
     _mark_paste()
     _arm_autopaste(batch_dir)
-    _start_pull_async(batch_dir)
+    if start_thread:
+        threading.Thread(target=_pull_worker, args=(batch_dir,),
+                         daemon=True, name="ClipPull").start()
     try:
         print(f"[clip] 收到 {via}(数据未就绪) → 先吞下, 拉完自动补发", flush=True)
     except Exception:  # noqa: BLE001
@@ -611,6 +637,21 @@ def _maybe_auto_paste(batch_dir: str | None = None) -> None:
         return
     if batch_dir is not None and _autopaste.get("batch") not in (None, batch_dir):
         return                              # ★ 0.5.27: 挂着的是别的批次
+    # ★ 0.5.29: 拉完到补发之间批次可能已被取消 / 剪贴板已换成别的内容 →
+    #   绝不能往当前应用补发 Ctrl+V(会把别的东西粘进去)
+    bd = batch_dir if batch_dir is not None else _autopaste.get("batch")
+    if bd is not None:
+        with _PENDING_LOCK:
+            st = _PENDING.get(bd)
+            alive = bool(st is not None and st.get("fetched")
+                         and not st.get("cancel"))
+            want = {str(x) for x in (st.get("paths") or ())} if st else set()
+        cur = cb.pending_paths()
+        # 剪贴板上还挂着但换成了别的路径 → 别补发; 探不到(cur 空, 如无渲染窗)
+        # 时保持旧行为(清空/替换路径另由 _on_files_cleared 负责 disarm)
+        if not alive or (cur and {str(x) for x in cur} != want):
+            _disarm_autopaste()
+            return
     _disarm_autopaste()
     try:
         import ctypes
@@ -668,7 +709,7 @@ def _keys_now() -> tuple:
 
 def _rclick_watch() -> None:
     """轮询右键/左键/Ctrl+V/Shift+Insert 的按下时刻(给 _is_paste_gesture 用)。"""
-    global _last_rclick, _last_lclick, _last_vpaste
+    global _last_rclick, _last_lclick, _last_vpaste, _rclick_lb_down
     try:
         prev_r = prev_l = prev_v = prev_ins = False
         while True:
@@ -677,6 +718,7 @@ def _rclick_watch() -> None:
             t = time.monotonic()
             if rb and not prev_r:
                 _last_rclick = t
+                _rclick_lb_down = lb
             if lb and not prev_l:
                 _last_lclick = t
             if v and not prev_v and ctrl:
@@ -706,9 +748,9 @@ def _is_paste_gesture() -> bool:
                 (now - _last_lclick) <= _LCLICK_PASTE_WINDOW_S:
             return True
         # ★ 0.5.28: 左键此刻正按着 = 20ms 轮询还没采到这次按下(实时兜底)。
-        #   外围已确认最近 6s 内有过右键, 不能再要求 _last_lclick 更新(它还是
-        #   右键之前的旧值 → 这个兜底恰好在该生效的竞态里失效)
-        if lb:
+        # ★ 0.5.29: 但"右键那一刻左键就已按着"(拖动/长按)不算 —— 否则右键后
+        #   6s 内的任何按住左键都会被当粘贴
+        if lb and not _rclick_lb_down:
             return True
     return False
 
@@ -903,7 +945,10 @@ def _pull_worker(batch_dir: str) -> None:
             if do_del:
                 _PENDING.pop(batch_dir, None)
         if do_del:
-            _rmtree_batch(batch_dir)
+            if not _rmtree_batch(batch_dir):
+                # ★ 0.5.29: 删不掉(文件被占用) → 起重试线程, 别留孤儿目录
+                threading.Thread(target=_retry_delete, args=(batch_dir,),
+                                 daemon=True, name="ClipRetryDel").start()
         return
     if not ok:
         try:
@@ -1174,14 +1219,18 @@ class ClipInbox(_BoundThread):
         manifest: list[dict] = []
         doc = {"files": [], "total": 0, "id": ""}
         fid = ""
+        # ★ 0.5.29: 加随机后缀 —— 同一毫秒并发两条连接会撞同一个目录
         batch_dir = os.path.join(
             self.recv_root,
             time.strftime("%Y%m%d-%H%M%S") +
-            f"-{int(time.time() * 1000) % 1000:03d}")
+            f"-{int(time.time() * 1000) % 1000:03d}-{uuid.uuid4().hex[:6]}")
         saved: list[str] = []
         total_written = 0
         cur_fh = None
         cur_left = 0
+        cur_idx = -1
+        seen_idx: set = set()          # ★ 0.5.29: 收到过 K_FILE_START 的下标
+        done_idx: set = set()          # ★ 0.5.29: 完整收完(K_FILE_END)的下标
         ok = False
         try:
             while True:
@@ -1255,7 +1304,20 @@ class ClipInbox(_BoundThread):
                         # 直接覆盖会把旧句柄漏掉(锁着文件, 之后删不掉)
                         self.last_error = "文件帧重叠(缺少 FILE_END)"
                         break
+                    if idx in seen_idx:
+                        # ★ 0.5.29: 重复的文件头会把同一路径写两遍/计数虚增
+                        self.last_error = "重复的文件头"
+                        break
                     entry = manifest[idx]
+                    try:
+                        _want_sz = max(0, int(entry.get("size", 0) or 0))
+                    except (TypeError, ValueError):
+                        _want_sz = 0
+                    if int(size) != _want_sz:
+                        # ★ 0.5.29: 帧内长度必须与清单一致(与 pull_files 同口径)
+                        self.last_error = "文件长度与清单不一致"
+                        break
+                    seen_idx.add(idx)
                     rel = sanitize_relpath(entry.get("name", ""))
                     if not rel:
                         self.stats["rejected"] += 1
@@ -1271,6 +1333,7 @@ class ClipInbox(_BoundThread):
                                 exist_ok=True)
                     cur_fh = open(dest, "wb")
                     cur_left = int(size)
+                    cur_idx = idx
                     saved.append(dest)
                 elif kind == K_FILE_DATA:
                     if cur_fh is None:
@@ -1296,7 +1359,16 @@ class ClipInbox(_BoundThread):
                     if cur_left > 0:
                         self.last_error = f"文件长度不足(差 {cur_left} 字节)"
                         break
+                    done_idx.add(cur_idx)
                 elif kind == K_DONE:
+                    # ★ 0.5.29: K_DONE 前必须没有半开句柄、且收到的文件数 == 清单
+                    if cur_fh is not None:
+                        self.last_error = "文件帧未结束"
+                        break
+                    if seen_idx and len(done_idx) != len(manifest):
+                        self.last_error = (
+                            f"文件数量与清单不一致({len(done_idx)}/{len(manifest)})")
+                        break
                     ok = True
                     break
             if ok:
@@ -1353,9 +1425,11 @@ class ClipInbox(_BoundThread):
                     cur_fh.close()
                 except OSError:
                     pass
-            if not ok and saved:
+            if not ok:
                 # ★ 0.5.23: 半截失败的批次没人登记(_PENDING 只收 ok 的), 之前就
                 #   一直躺在 received\ 里直到重启 prune 才清。现在当场删掉。
+                # ★ 0.5.29: 不再限定 saved 非空 —— open() 失败时目录已建但 saved
+                #   为空, 以前会漏删空目录树
                 try:
                     shutil.rmtree(batch_dir, ignore_errors=True)
                 except OSError:
@@ -1387,8 +1461,17 @@ class ClipInbox(_BoundThread):
                                             + str(e.get("name") or src))
                                .encode("utf-8")[:150])
                     return
+                try:
+                    fh = open_shared_read(src)
+                except OSError as exc:
+                    # ★ 0.5.29: 先打开再发 FILE_START —— 以前先发头、打开失败直接
+                    #   断开, 对端已按头建了空文件, 错误也变成含糊的"对端断开"
+                    send_frame(conn, K_ACK,
+                               b"\x00" + ("无法读取源文件: " + str(exc))
+                               .encode("utf-8")[:150])
+                    return
                 send_frame(conn, K_FILE_START, struct.pack("<HQ", idx, size))
-                with open_shared_read(src) as fh:
+                with fh:
                     left = size
                     while left > 0:
                         piece = fh.read(min(CHUNK, left))
@@ -1548,14 +1631,21 @@ class ClipOutbox:
                     if not self._q:
                         break
                     blob, entries = self._q.pop(0)
+                if self._stop.is_set():
+                    break                     # ★ 0.5.29: stop() 后别清 _cancel 接着发
                 self._cancel.clear()
                 self._busy = True
                 self._t0 = time.monotonic()
                 self._prog_t = 0.0
                 self._prog_last = -1.0
-                ok, sent, msg = push_clipboard(
-                    self.host, self.port, blob, entries,
-                    on_progress=self._on_progress, cancel=self._cancel)
+                try:
+                    ok, sent, msg = push_clipboard(
+                        self.host, self.port, blob, entries,
+                        on_progress=self._on_progress, cancel=self._cancel)
+                except Exception as exc:  # noqa: BLE001
+                    # ★ 0.5.29: 未预期异常以前直接杀死发送线程(_busy 永 True, 队列
+                    #   永久不消费)
+                    ok, sent, msg = False, 0, f"{type(exc).__name__}: {exc}"
                 # ★ 先更新计数再打日志: 日志里有 print + 浮点运算,
                 #   放在计数前会让"接收端已收到 3 份"与"发送端 sent==3"
                 #   之间多出一个窗口(测试里表现为偶发 2 == 3)。

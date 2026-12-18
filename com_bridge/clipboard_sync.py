@@ -50,6 +50,7 @@ class ClipboardSync:
         self._last_hash = b""
         self._last_files_hash = b""
         self._self_write_until = 0.0
+        self._self_write_seq = -1
         self.stats = {"sent": 0, "files_sent": 0, "skipped_self": 0,
                       "skipped_same": 0, "skipped_big": 0, "errors": 0}
 
@@ -70,7 +71,9 @@ class ClipboardSync:
     def note_self_write(self) -> None:
         """自己刚写过剪贴板: 不要把它当成"用户复制"。"""
         self._self_write_until = time.monotonic() + SELF_WRITE_GRACE_S
-        self._last_seq = cb.sequence_number()
+        sq = cb.sequence_number()
+        self._self_write_seq = sq
+        self._last_seq = sq
 
     # -- 主循环 ------------------------------------------------------
 
@@ -95,11 +98,14 @@ class ClipboardSync:
                 self.stats.get("skipped_self", 0) + 1
             return
         # 第二道兜底: 时间窗(标记可能被别的程序清掉)
+        # ★ 0.5.29: 只忽略自己刚写的那一版(seq == _self_write_seq)。以前宽限期内
+        #   任何 seq 都直接提交掉 → 用户在对端粘贴后 1.2s 内复制的新内容被永久丢弃
         if time.monotonic() < self._self_write_until:
-            self._last_seq = seq
-            self.stats["skipped_self"] = \
-                self.stats.get("skipped_self", 0) + 1
-            return
+            if seq == self._self_write_seq:
+                self._last_seq = seq
+                self.stats["skipped_self"] = \
+                    self.stats.get("skipped_self", 0) + 1
+                return
 
         # -- 文件优先: 复制文件时剪贴板里往往还带着路径文本, 混发没意义 --
         if self._on_files is not None:
@@ -110,10 +116,12 @@ class ClipboardSync:
                 return
 
         payload = cb.sample()
+        if payload is None:
+            # ★ 0.5.23: 打不开剪贴板(被别的程序占着)时**不提交 seq** —— 下一轮重试。
+            return
         if not payload:
-            # ★ 0.5.23: 读不到内容(剪贴板被别的程序占着 / 空)时**不提交 seq** ——
-            #   下一轮重试。之前一开始就把 seq 记下了, 剪贴板忙那一刻的复制
-            #   会被永久丢掉(序列号不再变, 永远不再采到)。
+            # ★ 0.5.29: 打开成功但内容不支持/为空 → 提交 seq, 别 4Hz 反复读大 DIB
+            self._last_seq = seq
             return
         if sum(len(v) for v in payload.values()) > cb.MAX_PAYLOAD:
             self._last_seq = seq          # 明确跳过(过大) → 提交 seq, 别反复读
@@ -128,6 +136,11 @@ class ClipboardSync:
             self._last_seq = seq
             self.stats["skipped_same"] = \
                 self.stats.get("skipped_same", 0) + 1
+            return
+        # ★ 0.5.29: 采样到现在之间剪贴板若已被改动(对端 apply 刚写进来/用户又复制)
+        #   或已变成我们自己的内容 → 别发这份陈旧内容, 留待下一轮按新状态处理
+        if cb.is_owned_by_us():
+            # 采样到现在剪贴板已变成我们自己的内容(对端 apply 刚写进来) → 别回发
             return
         try:
             print(f"[clip] 发送 {cb.describe(payload)} / "
@@ -150,16 +163,24 @@ class ClipboardSync:
             print(f"[clip] 文件清单警告 {len(warnings)} 条: "
                   f"{'; '.join(warnings[:3])}", flush=True)
         if not entries:
+            # ★ 0.5.29: 终态(空目录/全不可读)也提交 seq —— 否则 4Hz 反复 os.walk
+            if seq is not None:
+                self._last_seq = seq
             return
         # ★ 0.5.27: 复制阶段就卡上限 —— 以前只在粘贴拉取时才报"文件过多/过大",
         #   复制时看起来成功, 对端却挂着永远拉不下来的清单。
+        # ★ 0.5.29: 超限是终态 → 提交 seq, 别每 250ms 重扫整棵目录树刷日志
         if len(entries) > MAX_FILES:
             print(f"[clip] !! 文件数过多({len(entries)} > {MAX_FILES})，本次不发送",
                   flush=True)
+            if seq is not None:
+                self._last_seq = seq
             return
         if total > MAX_FILE_BYTES:
             print(f"[clip] !! 文件总量过大({total} 字节)，本次不发送",
                   flush=True)
+            if seq is not None:
+                self._last_seq = seq
             return
         # ★ 0.5.18: 不再按内容摘要去重 —— 用户要求"每次重新复制都要重新刷新
         #   传输清单"。上一轮拉完/清理后, 对端剪贴板里的路径已经作废; 再复制
@@ -173,6 +194,8 @@ class ClipboardSync:
         manifest = cb.pack_file_manifest(entries, fid=fid)
         blob = cb.marshall({cb.FMT_FILES: manifest})
         if not blob:
+            if seq is not None:
+                self._last_seq = seq
             return
         try:
             self._on_files(blob, entries)

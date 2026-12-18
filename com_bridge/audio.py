@@ -177,6 +177,7 @@ class LoopbackCapture:
             AUDCLNT_STREAMFLAGS_LOOPBACK,
             self.BUFFER_DURATION_HNS, 0, mix, zero,
         )
+        _co_task_free(mix)
         self.buffer_frames = ac.GetBufferSize()
         out = ac.GetService(ctypes.byref(IID_IAudioCaptureClient))
         # 必须持有 out 的引用! comtypes 的 IUnknown 包装在 __del__ 里 Release,
@@ -209,14 +210,25 @@ class LoopbackCapture:
         while True:
             try:
                 ptr, frames, flags, devpos, qpc = self._cap.GetBuffer()
-            except Exception:  # noqa: BLE001  ★ 0.5.27: pycaw 抛 comtypes.COMError
+            except Exception as exc:  # noqa: BLE001  ★ 0.5.27: pycaw 抛 comtypes.COMError
                 # (不是 OSError —— 以前捕不到, 换默认设备/拔耳机时采集线程直接死)
+                # ★ 0.5.29: 记数+限频日志+短睡(以前立刻 return None → 上层紧循环空转)
+                self.read_errors = getattr(self, "read_errors", 0) + 1
+                if self.read_errors <= 3 or self.read_errors % 200 == 0:
+                    print(f"[audio] !! 采集 GetBuffer 异常#{self.read_errors}: "
+                          f"{exc}", flush=True)
+                time.sleep(0.05)
                 return None
             if frames == 0:
                 try:
                     self._cap.ReleaseBuffer(0)
                 except Exception:  # noqa: BLE001
-                    return None
+                    # ★ 0.5.29: 别直接 return(绕过睡眠/超时检查 → 空转); 睡一下再试
+                    self.empty_reads += 1
+                    time.sleep(0.003)
+                    if time.monotonic() >= deadline:
+                        return None
+                    continue
                 self.empty_reads += 1
                 if time.monotonic() >= deadline:
                     return None
@@ -367,6 +379,15 @@ class BoundaryFader:
 _np_cache: list = []
 
 
+def _co_task_free(ptr) -> None:
+    """★ 0.5.29: GetMixFormat() 返回的 WAVEFORMATEX* 是 CoTaskMemAlloc 分配的,
+    以前从不释放 —— 每次 start()/重连都泄漏一块。"""
+    try:
+        ctypes.windll.ole32.CoTaskMemFree(ctypes.cast(ptr, ctypes.c_void_p))
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _np():
     """惰性拿 numpy(本模块多处需要, 统一入口避免重复 import 开销)。"""
     if not _np_cache:
@@ -430,6 +451,7 @@ class LoopbackRenderer:
         zero = GUID("{00000000-0000-0000-0000-000000000000}")
         ac.Initialize(AUDCLNT_SHARED, 0,
                       self.BUFFER_DURATION_HNS, 0, mix, zero)
+        _co_task_free(mix)
         self.buffer_frames = ac.GetBufferSize()
         out = ac.GetService(ctypes.byref(IID_IAudioRenderClient))
         # 同 LoopbackCapture: 必须持有 out 引用, 否则悬垂指针
@@ -478,6 +500,7 @@ class LoopbackRenderer:
         frames = len(pcm) // self.block_align
         if frames == 0:
             return 0
+        pcm = pcm[: frames * self.block_align]   # ★ 0.5.29: 尾部残字节不能进缓冲区
         def _err_keep(msg: str) -> None:
             """★ 0.5.28: 出错时把已合并的 pcm 存回 _pending(别把上一轮暂存丢了),
             计数并限频打印(设备失效不该无声无息)。"""
@@ -513,11 +536,25 @@ class LoopbackRenderer:
             return 0
         try:
             ptr = self._rc.GetBuffer(n)
+        except Exception as exc:  # noqa: BLE001
+            _err_keep(f"GetBuffer: {exc}")
+            return 0
+        try:
             ctypes.memmove(ptr, pcm[: n * self.block_align],
                            n * self.block_align)
+        except Exception as exc:  # noqa: BLE001
+            try:
+                self._rc.ReleaseBuffer(n, 0)
+            except Exception:  # noqa: BLE001
+                pass
+            _err_keep(f"memmove: {exc}")
+            return 0
+        try:
             self._rc.ReleaseBuffer(n, 0)
         except Exception as exc:  # noqa: BLE001
-            _err_keep(f"GetBuffer/ReleaseBuffer: {exc}")
+            # ★ 0.5.29: GetBuffer 成功后一定要 ReleaseBuffer(已在上方成功调用);
+            #   若这里抛异常说明设备已失效
+            _err_keep(f"ReleaseBuffer: {exc}")
             return 0
         # ★ 没写完的尾部留到下一轮, 绝不丢弃
         if n < frames:
@@ -692,6 +729,13 @@ class Resampler:
             self._pos = max(0.0, self._pos - drop)
             self._starved_frames = 0.0
 
+        # ★ 0.5.29: 公共 API 防呆 —— ratio=0 会除零, NaN/负数产出垃圾
+        try:
+            ratio = float(ratio)
+        except (TypeError, ValueError):
+            ratio = 1.0
+        if not math.isfinite(ratio) or ratio <= 0:
+            ratio = 1.0
         avail = len(self._buf)
         # 留最后一帧作插值右端点; 另保留 KEEP_FRAMES 帧不过度抽取。
         # ★ sinc 抽头半宽 = TAPS/2; 右端要留够整个右翼, 否则末端被零填充
@@ -705,6 +749,9 @@ class Resampler:
         # ★ 积压达到应急阈值时**忽略预算**先排空 —— 宁可让调用方多拿一
         #   批(它有 carry 逻辑), 也不要攒到 500ms 后一声不响丢掉半秒音频。
         _draining = avail > DRAIN_AT
+        # 排空时故意忽略预算(0.5.22 起的既定设计, 由 test_resampler_backlog 锁定):
+        # 宁可让调用方多拿一批(server 有 _render_carry 兜底), 也不要攒到 500ms 后
+        # 一声不响丢掉半秒音频
         if max_out is None or _draining:
             out_n = avail_out
             if _draining:
@@ -965,6 +1012,9 @@ class AlignedStreamBuffer:
         frames = len(pcm) // self.block_align
         if frames == 0:
             return
+        if len(pcm) != frames * self.block_align:
+            # ★ 0.5.29: 非整帧尾部会污染重采样 reshape(ValueError 杀死渲染线程)
+            pcm = pcm[: frames * self.block_align]
         with self._lock:
             self._buf.append((ts_us, pcm))
             self.frames_in += frames
@@ -1149,6 +1199,15 @@ class AlignedStreamBuffer:
             return None
         merged = b"".join(chunks) if len(chunks) > 1 else chunks[0]
         self.frames_out += len(merged) // self.block_align
+        # ★ 0.5.29: 旁路取数据后清掉重采样器里残留的旧帧 —— 否则下一次 pop_aligned
+        #   会把更早的 ~2ms 吐出来(时间倒序/重复 → 咔哒声)
+        try:
+            rs = getattr(self, "_rs", None)
+            if rs is not None:
+                rs._buf = None
+                rs._pos = 0.0
+        except Exception:  # noqa: BLE001
+            pass
         return merged
 
     def trim_to(self, target_ms: float, max_skip_ms: float = 2.0) -> int:

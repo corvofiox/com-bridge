@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from .clock import ClockSync, now_us
 from .protocol import (
     AUDIO_PORT,
+    frame_bytes_per_sample,
     CLIPBOARD_PORT,
     CODE_TO_SIDE,
     CONTROL_PORT,
@@ -183,16 +184,28 @@ class BeaconListener:
             except OSError:
                 pass
             return None
-        s.settimeout(self.timeout_s)
+        # ★ 0.5.29: 以前收到第一条非本程序广播(24800 端口与 Deskflow/Synergy 共用)
+        #   就立刻 return None —— 改为在 timeout_s 内循环忽略无关数据报
+        deadline = time.monotonic() + max(0.05, float(self.timeout_s))
         try:
-            data, addr = s.recvfrom(2048)
-            beacon = Beacon.from_json(data.decode("utf-8", errors="replace"))
-            if beacon is not None and (not beacon.host
-                                       or beacon.host.startswith("127.")):
-                beacon = Beacon(host=addr[0], port=beacon.port, role=beacon.role,
-                                name=beacon.name, caps=beacon.caps)
-            return beacon
-        except (socket.timeout, TimeoutError, OSError):
+            while True:
+                remain = deadline - time.monotonic()
+                if remain <= 0:
+                    return None
+                s.settimeout(remain)
+                try:
+                    data, addr = s.recvfrom(2048)
+                except (socket.timeout, TimeoutError):
+                    return None
+                beacon = Beacon.from_json(data.decode("utf-8", errors="replace"))
+                if beacon is None:
+                    continue
+                if not beacon.host or beacon.host.startswith("127."):
+                    beacon = Beacon(host=addr[0], port=beacon.port,
+                                    role=beacon.role, name=beacon.name,
+                                    caps=beacon.caps)
+                return beacon
+        except OSError:
             return None
         finally:
             s.close()
@@ -283,7 +296,15 @@ class AudioSender:
         hdr = AudioHeader(rate=rate, bits=bits, channels=channels,
                           chan_mask=chan_mask, seq=self.seq, ts_us=ts_us)
         try:
-            self._sock.sendto(hdr.pack() + pcm, self.addr)
+            pkt = hdr.pack() + pcm
+        except Exception as exc:  # noqa: BLE001  ★ 0.5.29: 不支持的采样率会抛 ValueError
+            self.pack_errors = getattr(self, "pack_errors", 0) + 1
+            if self.pack_errors <= 3:
+                print(f"[audio-tx] !! 打包失败(rate={rate} bits={bits} "
+                      f"ch={channels}): {exc}", flush=True)
+            return
+        try:
+            self._sock.sendto(pkt, self.addr)
         except OSError:
             pass
 
@@ -308,6 +329,18 @@ def _bind_exclusive(sock: socket.socket, port: int) -> None:
         except OSError:
             pass
     sock.bind(("0.0.0.0", port))
+
+
+def _udp_no_reset(sock: socket.socket) -> None:
+    """★ 0.5.29: Windows 下单播 UDP socket 未连接时向其发数据若收到 ICMP 端口不可达,
+    下一次 recvfrom 会抛 WSAECONNRESET(10054) —— 默认会把接收线程直接打死。
+    关掉 SIO_UDP_CONNRESET(仅 Windows 有此选项)。"""
+    try:
+        opt = getattr(socket, "SIO_UDP_CONNRESET", None)
+        if opt is not None:
+            sock.ioctl(opt, False)
+    except OSError:
+        pass
 
 
 class _BoundThread(threading.Thread):
@@ -337,6 +370,8 @@ class _BoundThread(threading.Thread):
                 f"端口 {self.port} 绑定失败({exc.strerror or exc}); "
                 f"可能已有另一个 Com Bridge 实例在运行"
             ) from exc
+        if self._kind == socket.SOCK_DGRAM:
+            _udp_no_reset(s)
         self._sock = s
 
     def stop(self) -> None:
@@ -366,6 +401,7 @@ class AudioReceiver(_BoundThread):
         if s is None:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             _bind_exclusive(s, self.port)
+            _udp_no_reset(s)
             self._sock = s
         s.settimeout(0.5)
         while not self._stop_ev.is_set():
@@ -373,8 +409,16 @@ class AudioReceiver(_BoundThread):
                 data, _addr = s.recvfrom(65535)
             except (socket.timeout, TimeoutError):
                 continue
-            except OSError:
-                break
+            except OSError as exc:
+                # ★ 0.5.29: 除 stop() 外的瞬时错误(WSAECONNRESET 等)不能打死接收线程
+                if self._stop_ev.is_set():
+                    break
+                self.rx_errors = getattr(self, "rx_errors", 0) + 1
+                if self.rx_errors <= 3:
+                    print(f"[audio-rx] 接收异常#{self.rx_errors}: {exc}",
+                          flush=True)
+                time.sleep(0.02)
+                continue
             if len(data) < 15:
                 continue
             try:
@@ -382,6 +426,17 @@ class AudioReceiver(_BoundThread):
             except ValueError:
                 continue
             pcm = data[15:]
+            # ★ 0.5.29: 校验声道数/位深与整帧对齐 —— 畸形/声道不匹配的包直接丢,
+            #   不能让错误 block_align 的 PCM 进重采样(reshape ValueError 会杀死渲染线程)
+            ch = int(getattr(hdr, "channels", 0) or 0)
+            bits = int(getattr(hdr, "bits", 0) or 0)
+            try:
+                fbs = frame_bytes_per_sample(bits) if bits in (16, 24, 32) else 0
+            except Exception:  # noqa: BLE001
+                fbs = 0
+            if ch <= 0 or fbs == 0 or not pcm or len(pcm) % (fbs * ch):
+                self.bad_packets = getattr(self, "bad_packets", 0) + 1
+                continue
             self._track_seq(hdr.seq)
             self.frames_received += 1
             if self._on_frame is not None:
@@ -522,6 +577,13 @@ class InputSender:
         老 peer 不会因为收到心跳而报错, 只是不会打洞。
         """
         try:
+            # ★ 0.5.29: 与 send() 一致 —— 借用了接收 socket 就从它发(打洞要求)
+            if self._borrowed_rx is not None:
+                try:
+                    self._borrowed_rx.send_heartbeat_to(self.addr)
+                    return
+                except Exception:  # noqa: BLE001
+                    pass
             self._sock.sendto(heartbeat_payload(), self.addr)
         except OSError:
             pass
@@ -663,6 +725,7 @@ class InputReceiver(_BoundThread):
         if s is None:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             _bind_exclusive(s, self.port)
+            _udp_no_reset(s)
             self._sock = s
         s.settimeout(0.5)
         while not self._stop_ev.is_set():
@@ -673,8 +736,19 @@ class InputReceiver(_BoundThread):
                 #   **下一条事件**到来才生效(最多迟一个超时 = 0.5s)。
                 self._flush()
                 continue
-            except OSError:
-                break
+            except OSError as exc:
+                # ★ 0.5.29: Windows UDP 的 WSAECONNRESET 等瞬时错误不能打死线程;
+                #   退出前把攒着的批交付掉(可能含 KEY_UP)
+                if self._stop_ev.is_set():
+                    self._flush()
+                    break
+                self.rx_errors = getattr(self, "rx_errors", 0) + 1
+                if self.rx_errors <= 3:
+                    print(f"[input-rx] 接收异常#{self.rx_errors}: {exc}",
+                          flush=True)
+                self._flush()
+                time.sleep(0.02)
+                continue
             self.packets += 1
             self.last_from = addr[0]
             # 心跳包: 长度恰好 4 且首字节是 EV_HEARTBEAT。
@@ -1112,8 +1186,16 @@ class ControlServer(_BoundThread):
                 conn, addr = s.accept()
             except (socket.timeout, TimeoutError):
                 continue
-            except OSError:
-                break
+            except OSError as exc:
+                # ★ 0.5.29: 除 stop() 外的瞬时 accept 错误不能永久打死 accept 线程
+                if self._stop_ev.is_set():
+                    break
+                self.accept_errors = getattr(self, "accept_errors", 0) + 1
+                if self.accept_errors <= 3:
+                    print(f"[ctrl] accept 异常#{self.accept_errors}: {exc}",
+                          flush=True)
+                time.sleep(0.05)
+                continue
             self.client_addr = addr
             # ★ 0.5.23: 新连接先把上一会话的协商状态清干净 —— 之前 client_caps /
             #   client_shape / negotiated_minor 一直沿用旧值: accept 时的
@@ -1187,25 +1269,29 @@ class ControlServer(_BoundThread):
         conn.settimeout(min(10.0, self.IDLE_TIMEOUT_S))
         last_rx = time.monotonic()
         while not self._stop_ev.is_set():
-            try:
-                chunk = conn.recv(4096)
-            except (socket.timeout, TimeoutError):
-                # ★ 不能无限 continue: 半开连接(对端已消失但没发 FIN)会让
-                #   recv 一直超时, 而 accept 在本线程里 -> 整个控制通道永久
-                #   卡死(2026-12-16 真实踩到, 80 分钟重连不进)。对端每 5s
-                #   一次 SYNC, 空闲超过 IDLE_TIMEOUT_S 必是死连接, 关会话
-                #   回到 accept 等它重连。
-                if time.monotonic() - last_rx >= self.IDLE_TIMEOUT_S:
-                    print(f"[server] 控制通道 {self.IDLE_TIMEOUT_S:.0f}s "
-                          f"无数据(半开连接) -> 关闭会话, 等待重连", flush=True)
+            # ★ 0.5.29: 握手阶段的 recv 可能一次带回多行(buf 里已有完整行) ——
+            #   先处理积压再 recv, 否则要等到下一包到达才处理(对端等回复会卡到超时)
+            if b"\n" not in buf:
+                try:
+                    chunk = conn.recv(4096)
+                except (socket.timeout, TimeoutError):
+                    # ★ 不能无限 continue: 半开连接(对端已消失但没发 FIN)会让
+                    #   recv 一直超时, 而 accept 在本线程里 -> 整个控制通道永久
+                    #   卡死(2026-12-16 真实踩到, 80 分钟重连不进)。对端每 5s
+                    #   一次 SYNC, 空闲超过 IDLE_TIMEOUT_S 必是死连接, 关会话
+                    #   回到 accept 等它重连。
+                    if time.monotonic() - last_rx >= self.IDLE_TIMEOUT_S:
+                        print(f"[server] 控制通道 {self.IDLE_TIMEOUT_S:.0f}s "
+                              f"无数据(半开连接) -> 关闭会话, 等待重连",
+                              flush=True)
+                        break
+                    continue
+                except OSError:
                     break
-                continue
-            except OSError:
-                break
-            if not chunk:
-                break
-            last_rx = time.monotonic()
-            buf += chunk
+                if not chunk:
+                    break
+                last_rx = time.monotonic()
+                buf += chunk
             while b"\n" in buf:
                 line, _, buf = buf.partition(b"\n")
                 text = line.decode("utf-8", errors="replace").strip()

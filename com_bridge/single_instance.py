@@ -39,6 +39,15 @@ from ctypes import wintypes
 
 kernel32 = ctypes.windll.kernel32
 user32 = ctypes.windll.user32
+# ★ 0.5.29: 64 位 HWND 必须声明原型(默认 c_int 截断)
+user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+user32.GetWindowTextLengthW.restype = ctypes.c_int
+user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetWindowTextW.restype = ctypes.c_int
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND,
+                                            ctypes.POINTER(wintypes.DWORD)]
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+kernel32.GetCurrentProcessId.restype = wintypes.DWORD
 
 ERROR_ALREADY_EXISTS = 183
 SW_RESTORE = 9

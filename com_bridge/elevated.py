@@ -287,7 +287,8 @@ def _full_user(env: dict | None = None) -> str:
 
 
 def _register_script(exe: str, exe_args: str, full_user: str,
-                     enabled: bool = True) -> str:
+                     enabled: bool = True,
+                     workdir: str | None = None) -> str:
     """注册登录任务的 PowerShell 脚本(纯函数, 便于单测)。
 
     ★ enabled=False: 注册完**立刻禁用** —— 对应「管理员权限=开、开机自启=关」:
@@ -299,7 +300,9 @@ def _register_script(exe: str, exe_args: str, full_user: str,
         f"try {{ Unregister-ScheduledTask -TaskName {_ps_quote(TASK_NAME)} "
         f"-Confirm:$false -ErrorAction SilentlyContinue }} catch {{ }};"
         f"$a = New-ScheduledTaskAction -Execute {_ps_quote(exe)} "
-        f"-Argument {_ps_quote(exe_args)};"
+        f"-Argument {_ps_quote(exe_args)}"
+        + (f" -WorkingDirectory {_ps_quote(workdir)}" if workdir else "")
+        + ";"
         f"$t = New-ScheduledTaskTrigger -AtLogOn "
         f"-User {_ps_quote(full_user)};"
         f"$p = New-ScheduledTaskPrincipal -UserId {_ps_quote(full_user)} "
@@ -319,7 +322,14 @@ def _register_script(exe: str, exe_args: str, full_user: str,
 def _do_register(enabled: bool = True) -> int:
     exe, exe_args = _exe_path()
     full_user = _full_user()
-    return _powershell(_register_script(exe, exe_args, full_user, enabled))
+    wd = None
+    if not getattr(sys, "frozen", False):
+        # ★ 0.5.29: 源码兜底 `python -m com_bridge.gui` 的 sys.path[0]=cwd; 计划
+        #   任务默认 cwd 是 System32 → ModuleNotFoundError。给 -WorkingDirectory
+        #   (包父目录) —— 与 request_elevated 的 lpDirectory 同一修法
+        wd = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return _powershell(_register_script(exe, exe_args, full_user, enabled,
+                                        workdir=wd))
 
 
 def _do_unregister() -> int:

@@ -691,10 +691,16 @@ class StatusBadge(tk.Label):
         super().__init__(parent, background=base, bd=0)
         self._state = state
         self._photo = None
+        self._key_cache = None
         self.set_state(state)
 
     def set_state(self, state: str, text: str | None = None) -> None:
         """state: run/wait/idle; text 覆盖胶囊文字(用于"启动失败"等异常态)。"""
+        # ★ 0.5.29: 500ms 轮询每次都会调到这里 → (state,text) 没变就别重建位图
+        _key = (state, text)
+        if _key == self._key_cache and self._photo is not None:
+            return
+        self._key_cache = _key
         self._state = state
         bgn, fgn, dotn, tx = _STATES.get(state, _STATES["idle"])
         if text:

@@ -235,7 +235,8 @@ def test_oversized_payload_skipped(monkeypatch):
 
 def test_server_wires_new_clipboard():
     from com_bridge.server import Server
-    src = inspect.getsource(Server._ensure_clipboard)
+    # 0.5.29: 接线主体移入 _ensure_clipboard_unlocked(外层加了锁)
+    src = inspect.getsource(Server._ensure_clipboard_unlocked)
     assert "ClipInbox" in src and "ClipOutbox" in src
     assert "ClipboardSync(" in src and "on_files=" in src
 

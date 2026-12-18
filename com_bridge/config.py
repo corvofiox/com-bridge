@@ -64,7 +64,17 @@ def config_path() -> str:
 
 
 def load() -> dict:
-    """读取配置; 任何异常都退回默认值(配置坏掉不该阻止程序启动)。"""
+    """读取配置; 任何异常都退回默认值(配置坏掉不该阻止程序启动)。
+
+    ★ 0.5.29: 加锁 —— 与 save() 的 os.replace 互斥(Windows 上别的线程正 open
+      读时 replace 会 PermissionError → save 返回 False 静默丢状态)。
+    """
+    with _LOCK:
+        return _load_unlocked()
+
+
+def _load_unlocked() -> dict:
+    """读取配置的实现(调用方须已持有 _LOCK; load() 的门面见上)。"""
     cfg = dict(_DEFAULTS)
     try:
         from .paths import migrate_from_legacy

@@ -373,6 +373,10 @@ class TestBug1CallbackStaysCheap:
         assert "register_keyboard" in inspect.getsource(
             input_mod.RawInputListener.__init__)
         run_src = inspect.getsource(input_mod.RawInputListener.run)
+        if "RIDEV_REMOVE" not in run_src:
+            # 0.5.29: run() 拆成了薄壳 + _init_and_loop(初始化失败也要清理)
+            run_src = inspect.getsource(
+                input_mod.RawInputListener._init_and_loop)
         assert "RIDEV_REMOVE" in run_src, \
             "必须显式注销键盘 RawInput(热重载/残留注册场景)"
         # 3) 原泄漏检测已废弃: _on_raw_input_event 不得再**调用**自愈

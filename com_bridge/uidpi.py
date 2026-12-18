@@ -35,6 +35,7 @@
 """
 from __future__ import annotations
 
+import math
 import os
 
 # 允许的取值范围: 低于 1.0 会把界面缩小(没有意义), 高于 3.0 只会把窗口撑到
@@ -49,10 +50,15 @@ def _from_env() -> float | None:
         return None
     try:
         if raw.endswith("%"):
-            return float(raw[:-1]) / 100.0
-        return float(raw)
+            v = float(raw[:-1]) / 100.0
+        else:
+            v = float(raw)
     except ValueError:
         return None
+    # ★ 0.5.29: "nan"/"inf" float() 也接受 → _clamp 对 nan 会变成 max_scale(3.0)
+    if not math.isfinite(v):
+        return None
+    return v
 
 
 def _from_system() -> float | None:

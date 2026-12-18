@@ -102,6 +102,21 @@ user32.SetCapture.restype = wintypes.HWND
 user32.GetCapture.argtypes = []
 user32.GetCapture.restype = wintypes.HWND
 user32.ReleaseCapture.argtypes = []
+# ★ 0.5.29: 64 位下 HWND 默认按 c_int 传/返会被截断(GetForegroundWindow() 变负数,
+#   与 hwnd 比较恒不等; SetForegroundWindow 传截断句柄失败) —— 补齐原型
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetActiveWindow.restype = wintypes.HWND
+user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+user32.SetActiveWindow.argtypes = [wintypes.HWND]
+user32.BringWindowToTop.argtypes = [wintypes.HWND]
+user32.EnableWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
+user32.DestroyWindow.argtypes = [wintypes.HWND]
+user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int,
+                                ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                wintypes.UINT]
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND,
+                                            ctypes.POINTER(wintypes.DWORD)]
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
 user32.ReleaseCapture.restype = wintypes.BOOL
 user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.c_void_p]
 user32.GetWindowRect.restype = wintypes.BOOL
@@ -310,7 +325,8 @@ class CursorHider:
         self._thread = threading.Thread(target=self._run, daemon=True,
                                         name=self._name)
         self._thread.start()
-        return self._ready.wait(3.0)
+        # ★ 0.5.29: 窗口类/窗口创建失败时线程已退出 —— 别报"启动成功"
+        return bool(self._ready.wait(3.0) and self._hwnd is not None)
 
     def stop(self) -> None:
         """停止并确保光标恢复可见(进程退出前必须调用)。"""
@@ -423,6 +439,9 @@ class CursorHider:
             #   动前台与捕获, 直接返回: 继续抢只会制造抖动, 而光标可见
             #   只是体验降级, 全屏程序被反复打断却是灾难性的。
             if self._steal_disabled(hwnd):
+                # ★ 0.5.29: 隐藏态踩刹车(全屏窗口抢走/连续抢失败) → 立刻退出隐藏:
+                #   释放捕获 + 收起透明全屏窗 + 恢复光标, 别跟全屏程序抢
+                self._do_show()
                 return 0
             if user32.GetForegroundWindow() != hwnd:
                 fg = user32.GetForegroundWindow()
@@ -490,6 +509,10 @@ class CursorHider:
                         self._counter_after_hide = _set_cursor_visibility(False)
             return 0
         if msg == WM_CAPTURECHANGED and self._shown:
+            # ★ 0.5.29: 刹车状态下不再重夺捕获(否则跟全屏程序互抢)
+            if self._steal_disabled(hwnd):
+                self._do_show()
+                return 0
             # 捕获被抢走(用户点击拖拽了别的应用): 不重新捕获的话,
             # 按线程的 ShowCursor 计数器和类光标都会**失去效力**, 光标
             # 重新现形。Deskflow 靠前台窗口维持, 我们靠重新捕获。
@@ -761,6 +784,12 @@ class CursorHider:
             self._hide_mono = time.monotonic()
             self._physical_streak = 0
             self._shown = True
+            # ★ 0.5.29: 跳过分支也要起保活定时器 —— 否则全屏窗口关掉/退出后本轮
+            #   再也不会隐藏, hidden 属性还谎报 True
+            user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t,
+                                        wintypes.UINT, ctypes.c_void_p]
+            user32.SetTimer.restype = ctypes.c_size_t
+            user32.SetTimer(self._hwnd, KEEPALIVE_TIMER_ID, KEEPALIVE_MS, None)
             return
         # 诊断: 完整隐藏流程执行次数(幂等提前返回的那条路不计入)
         self._hide_exec = getattr(self, "_hide_exec", 0) + 1
@@ -817,6 +846,10 @@ class CursorHider:
         self._shown = True
 
     def _do_show(self) -> None:
+        # ★ 0.5.29: 幂等 —— 重复 MSG_SHOW(stop 投 3 次 / agent 每次 place 投一次)
+        #   以前每次无条件 ShowCursor(TRUE), 线程计数器净 +1 不断累积
+        if not self._shown:
+            return
         # 诊断: 收起次数(与 _hide_exec 一起看, 突增 = hider 在反复抖动)
         self._show_exec = getattr(self, "_show_exec", 0) + 1
         # ★ 先置 _shown=False 再 ReleaseCapture: 释放捕获可能触发

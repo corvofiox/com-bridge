@@ -322,6 +322,8 @@ class Agent:
                 "且两台机器在同一局域网/同一网段。"
             )
         print(f"[agent] 发现主电脑 {beacon.name} @ {beacon.host}", flush=True)
+        # ★ 0.5.29: 记下信标里的控制端口(主电脑用 --port 改了端口时也能连上)
+        self._discovered_port = int(getattr(beacon, "port", 0) or 0) or None
         return beacon.host
 
     # -- 等待主电脑(开机自启/冷启动) ------------------------------------
@@ -388,6 +390,8 @@ class Agent:
                     self._clear_wait()
                     print(f"[agent] 发现主电脑 {beacon.name} @ {beacon.host}",
                           flush=True)
+                    self._discovered_port = \
+                        int(getattr(beacon, "port", 0) or 0) or None
                     return beacon.host
                 if self._stop.is_set():
                     raise HostWaitCancelled("等待主电脑期间被取消")
@@ -413,7 +417,9 @@ class Agent:
                     raise HostWaitCancelled("等待主电脑期间被取消")
                 t0 = time.monotonic()
                 ctrl = ControlClient(
-                    host, self.control_port or CONTROL_PORT,
+                    host, self.control_port
+                    or getattr(self, "_discovered_port", None)
+                    or CONTROL_PORT,
                     connect_timeout=self.PROBE_CONNECT_TIMEOUT_S)
                 if ctrl.connect():
                     self._clear_wait()
@@ -470,6 +476,13 @@ class Agent:
         # 1. 控制通道 + 对时
         # ★ 连不上不是错误: 进入等待(见 _wait_control), 主电脑就绪后握手。
         ctrl = self._wait_control(host)
+        if self._stop.is_set():
+            # ★ 0.5.29: 握手刚返回时用户已点停止 → 别再继续(否则僵尸角色)
+            try:
+                ctrl.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise HostWaitCancelled("等待主电脑期间被取消")
         # ★ 在 CAPS 里报告**本机真实地址**: 主电脑要用它当输入转发目标。
         #   不能只靠 TCP 源地址 —— 经过 NAT(如主路由是虚拟机里的 OpenWrt)
         #   时源地址会变成网关, 主电脑把输入事件发到网关就全丢了。
@@ -507,6 +520,15 @@ class Agent:
             flush=True,
         )
         self._control = ctrl
+        if self._stop.is_set():
+            # ★ 0.5.29: 握手(可达 ~1s 的 sync_clock/recv_shape)期间被停止 ——
+            #   stop() 早跑完了(那时 _control=None), 这里若继续会静音本机+起线程
+            try:
+                ctrl.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._control = None
+            raise HostWaitCancelled("等待主电脑期间被取消")
 
         # 2. loopback 采集 —— 只构造对象, start() 留到采集线程内(COM 线程亲和)
         self._cap = LoopbackCapture()
@@ -748,7 +770,7 @@ class Agent:
                             self.stats["qpc_gaps"] % 50 == 0:
                         print(f"[agent] !! 采集时间线断口(第 "
                               f"{self.stats['qpc_gaps']} 次): "
-                              f"qpc 偏差={_d / 10.0:+.1f}ms "
+                              f"qpc 偏差={_d / 10000.0:+.2f}ms "
                               f"(上一包 {_prev_qf} 帧)", flush=True)
             if qpc:
                 self._prev_qpc = int(qpc)
@@ -873,7 +895,7 @@ class Agent:
                     f"需要={1000.0:.0f}ms/s "
                     f"静包={self.stats.get('silence_sent', 0)} "
                     f"★时间线断口={self.stats.get('qpc_gaps', 0)} "
-                    f"最大偏差={getattr(self, '_max_qpc_delta_us', 0.0):.1f}ms"
+                    f"最大偏差={getattr(self, '_max_qpc_delta_us', 0.0) / 1000.0:.2f}ms"
                     f"{_clk}",
                     flush=True,
                 )
@@ -969,7 +991,7 @@ class Agent:
                     piece, rate=rate, bits=cap.bits, channels=ch,
                     chan_mask=0x3, ts_us=ts,
                 )
-                self.stats["frames_sent"] += 1
+                self.stats["frames_sent"] += take   # ★ 0.5.29: 按帧计数(与采集路径一致)
                 self.stats["bytes_sent"] += len(piece)
                 off += take
 
@@ -995,10 +1017,12 @@ class Agent:
         assert self._control is not None
         backoff = 2.0
         while not self._stop.is_set():
-            if self._stop.wait(5.0):
-                break
             ctrl0 = self._control
-            if ctrl0 is not None and getattr(ctrl0, "_sock", None) is not None:
+            alive = (ctrl0 is not None
+                     and getattr(ctrl0, "_sock", None) is not None)
+            if alive:
+                if self._stop.wait(5.0):
+                    break
                 try:
                     ctrl0.sync_clock(rounds=4)
                     backoff = 2.0
@@ -1006,16 +1030,21 @@ class Agent:
                 except (ConnectionError, OSError):
                     # 控制通道断了: 尝试重建
                     pass
-            # ★ 0.5.27: 已断开(_sock 为 None)时不再先对已关连接调 sync_clock
-            #   (立即抛错刷日志) —— 以前那样每轮多等两次, 重连间隔变 ~10s
+            else:
+                # ★ 0.5.27: 已断开(_sock 为 None)时不调 sync_clock(立即抛错刷日志)
+                # ★ 0.5.29: 断开态只在**这里**等 backoff —— 以前先在循环顶部等 5s
+                #   再在这里等 5s, 每轮 10s 才重连一次(与注释"每 5s"不符)
+                if self._stop.wait(max(0.2, backoff)):
+                    break
             host = self.server_host
             if not host:
                 break
-            print(f"[agent] 控制通道断开 -> 每 "
-                  f"{self.HOST_RETRY_INTERVAL_S:.0f}s 重连一次 {host}",
-                  flush=True)
-            if self._stop.wait(max(0.2, backoff)):
-                break
+            if alive:
+                print(f"[agent] 控制通道断开 -> 每 "
+                      f"{self.HOST_RETRY_INTERVAL_S:.0f}s 重连一次 {host}",
+                      flush=True)
+                if self._stop.wait(max(0.2, backoff)):
+                    break
             # ★ 2026-10-26 改为**固定** 5s(用户: "我之前定的不是每5秒
             #   请求一次么")。原来 2->4->5 的退避, 加上 connect 自身还能阻塞
             #   5s, 实测间隔 6.5~10s。现在恒定 5s 一格, 探测超时压到 1s。
@@ -1026,7 +1055,9 @@ class Agent:
             try:
                 self._control.close()
                 ctrl = ControlClient(
-                    host, self.control_port or CONTROL_PORT,
+                    host, self.control_port
+                    or getattr(self, "_discovered_port", None)
+                    or CONTROL_PORT,
                     connect_timeout=self.PROBE_CONNECT_TIMEOUT_S)
                 if not ctrl.connect():
                     print("[agent] 重连失败(主电脑未就绪?), 稍后重试",
@@ -1688,6 +1719,9 @@ class Agent:
             #   在状态翻转处)。之后每个事件都只转发位移, 不重复发方位 ——
             #   否则主机会被反复绝对定位, 反而钉死在同一个切向坐标上。
             self._send_return_place(x, y)
+            # ★ 0.5.29: 本地返回路径也置位(之前只有 UDP 路径置) —— 否则回程后
+            #   本地指针漂移仍会驱动主机光标(正是 1641 行注释描述的"对拉")
+            self._host_has_control = True
             print("[agent] 光标拖回主电脑 -> 回传输入", flush=True)
         # 主电脑的光标已被它自己的钩子冻住(不再随物理鼠标移动), 收到这里的
         # 相对移动后会自然往屏内推; 在本机做绝对定位既无必要也会干扰本机

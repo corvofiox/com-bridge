@@ -304,6 +304,9 @@ class Server:
     # -- 启动 ----------------------------------------------------------
 
     def start(self) -> None:
+        # ★ 0.5.29: __init__ 里取的 _start_mono 在对象构造 >1s 后才 start 时会让
+        #   起播"等突发落定"逻辑失效 —— 以真正 start() 时刻为准
+        self._start_mono = time.monotonic()
         # 15.6ms 的系统节拍会把渲染循环的 sleep/wait 量化, 水位随之抖动;
         # 音频路径要求亚毫秒调度, 必须先调高定时器分辨率
         enable_high_res_timer()
@@ -558,6 +561,8 @@ class Server:
           会全部发给路由器。正确做法: 等到带 adv_host 的 CAPS 再建。
         """
         src = addr[0] if addr else None
+        if not isinstance(caps, dict):
+            caps = {}                     # ★ 0.5.29: 畸形 CAPS(list/str)别抛
         adv = (caps or {}).get("adv_host") or None
         if not adv:
             # ★ 没有 adv_host: 不建立/不改动转发目标。
@@ -769,6 +774,16 @@ class Server:
     # -- 剪贴板跨屏同步(参考 Deskflow) ---------------------------------
 
     def _ensure_clipboard(self, peer_host: str) -> None:
+        # ★ 0.5.29: 心跳线程(1Hz)与 ControlServer 线程(CAPS/SHAPE)会并发调到这里 ——
+        #   以前无锁: 并发创建时后者的 bind 失败会把前者刚建好的 _clip_rx 覆盖成
+        #   None(引用丢失、端口泄漏、之后每次心跳都建失败刷日志)
+        lk = getattr(self, "_clip_ensure_lock", None)
+        if lk is None:
+            self._clip_ensure_lock = lk = threading.Lock()
+        with lk:
+            self._ensure_clipboard_unlocked(peer_host)
+
+    def _ensure_clipboard_unlocked(self, peer_host: str) -> None:
         """启动剪贴板双向同步。幂等 —— 可重复调用。
 
         ★ 参考 Deskflow 的设计(已读源码):
@@ -932,7 +947,9 @@ class Server:
             self.stats["peer_frames"] += 1
             if (self._ren is not None and self._ren.rate
                     and (hdr.rate != self._ren.rate
-                         or hdr.bits != self._ren.bits)):
+                         or hdr.bits != self._ren.bits
+                         or int(getattr(hdr, "channels", 0) or 0)
+                         != int(self._ren.channels or 0))):
                 # 格式不符: 记录但不混入(全网统一 48kHz 是前提)
                 self.stats["peer_rejected"] = self.stats.get("peer_rejected", 0) + 1
                 return
@@ -945,6 +962,12 @@ class Server:
             #   两种情况都会在播放流里留下缺口 = 可听咔哒。
             #   ★ 这是"副机打戳之后到主机入队之前"唯一能抓住丢数据的判据;
             #     若它恒为 0, 说明入站流严格连续, 断口不在这段路径。
+            if (self._ren is not None and self._ren.block_align
+                    and len(pcm) % self._ren.block_align):
+                # ★ 0.5.29: 非整帧 PCM 进重采样会 reshape 抛错杀死渲染线程 → 拒收
+                self.stats["peer_rejected"] = \
+                    self.stats.get("peer_rejected", 0) + 1
+                return
             _frames_in = len(pcm) // self._ren.block_align
             _prev_ts = getattr(self, "_prev_in_ts", 0)
             if _prev_ts:
@@ -1786,7 +1809,12 @@ class Server:
         ★ 只在**穿越态**下生效: 常态按到它不产生任何副作用(不改冷静期),
           否则用户平时按 Ctrl+Alt+Esc(部分编辑器/终端用)会莫名卡一下穿越。
         """
-        if self._edge is not None and self._edge.is_outside:
+        # ★ 0.5.29: 不只看 is_outside —— 若控制状态机竞态导致 edge 已 reset 但
+        #   relay 还开着(键鼠被吞), 逃生键必须照样能救回来
+        hk = getattr(self, "_hook", None)
+        relay_on = bool(hk is not None and getattr(hk, "relay", False))
+        edge = getattr(self, "_edge", None)
+        if (edge is not None and edge.is_outside) or relay_on:
             self._force_release("用户按下 Ctrl+Alt+Esc")
 
     def _acquire_control(self) -> None:
@@ -1824,6 +1852,16 @@ class Server:
         #   的"hider 已隐藏"分支直接放行, 不依赖本结论; 本结论只用于
         #   **非穿越期**的泄漏判断(它有 KBD_VERIFY_TTL_S 有效期, 到点自会重测)。
         self._kick_kbd_verify()
+        # ★ 0.5.29: 进入路径从 edge.update() 置位到这里的窗口里, 别的线程的
+        #   _force_release 可能已把它复位并释放过 → 复查, 已不在穿越态就收回控制
+        #   (否则 relay=True + 光标隐藏 + edge=False → 键鼠被永久吞掉)
+        _edge = getattr(self, "_edge", None)
+        if not (_edge is not None and _edge.is_outside):
+            self._release_control()
+            return
+        if self._entry_blocked():
+            self._release_control()
+            return
         if self._hider is not None:
             self._hider.hide()
 
@@ -2380,10 +2418,20 @@ class Server:
         #   若钩子还处于 relay(吞事件)状态而进程退出, 用户会面对一台
         #   "键鼠全无响应"的电脑 —— 最坏的用户体验, 且极难自查。
         #   钩子本身随进程销毁会被系统自动摘掉, 但显式关掉更稳妥。
+        if self._edge is not None:
+            try:
+                self._edge.reset()          # ★ 0.5.29: 别让还在排队的 RawInput 再开 relay
+            except Exception:  # noqa: BLE001
+                pass
         if self._hook is not None:
             self._hook.set_relay(False)
             self._hook.stop()
-            self._hook = None
+        if self._listener is not None:
+            # ★ 0.5.29: 先停 RawInput 再丢 _hook 引用 —— 否则还没处理完的输入
+            #   回调里 self._hook.request_reinstall() 抛 AttributeError
+            self._listener.stop()
+            self._listener = None
+        self._hook = None
         self._show_cursor()
         self._stop_cursor_hider()
         # ★ 剪贴板资源: 先停监听器(否则它还在读剪贴板), 再关收发
@@ -2403,8 +2451,6 @@ class Server:
                 obj.close()
         self._clip_rx = None
         self._clip_tx = None
-        if self._listener is not None:
-            self._listener.stop()
         for obj in (self._cap, self._ren):
             if obj is not None:
                 obj.stop()

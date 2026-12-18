@@ -188,12 +188,13 @@ class JitterBufferController:
     def update(self, actual_level_ms: float, jitter_ms: float) -> float:
         """actual_level_ms: 当前缓冲内可播放的毫秒数。
         jitter_ms: 最近测得的网络抖动(RTT 方差)。"""
-        # 网络抖动大 -> 抬高水位; 缓冲溢出/欠载 -> 回调
-        desired = actual_level_ms + jitter_ms
-        desired = max(self.min_ms, min(self.max_ms, desired))
-        error = desired - self.target_ms
+        # ★ 0.5.29: 旧式 error = (actual + jitter) - target 在稳态(actual≈target)
+        #   下恒 >0 → target 一路爬到上限且永不回落(实测 200 轮 60→200)。
+        #   改为: PI 追踪实际水位(actual - target), 抖动只作为水位**下限**
+        error = actual_level_ms - self.target_ms
         self._integral += self.ki * error
         self._integral = max(-50.0, min(50.0, self._integral))
-        self.target_ms += self.kp * error + self._integral
-        self.target_ms = max(self.min_ms, min(self.max_ms, self.target_ms))
+        floor = max(self.min_ms, min(self.max_ms, jitter_ms))
+        new_t = self.target_ms + self.kp * error + self._integral
+        self.target_ms = max(floor, min(self.max_ms, new_t))
         return self.target_ms

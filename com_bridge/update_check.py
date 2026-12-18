@@ -46,8 +46,8 @@ def parse_version(text: str) -> tuple[int, ...]:
     head = re.split(r"[-+]", str(text).strip(), 1)[0]
     nums = re.findall(r"\d+", head)
     if not nums:
-        nums = re.findall(r"\d+", str(text))     # 整串只有一个后缀数字时的兜底
-    if not nums:
+        # ★ 0.5.29: 不再对整串兜底 —— head 没数字的 tag(nightly-20261218 / -beta1)
+        #   以前被解析成 (1,)/(20261218,) → 比正式版"大" → 假更新提示
         return ()
     return tuple(int(n) for n in nums[:4])
 
@@ -112,7 +112,9 @@ def check(current: str = __version__, force: bool = False,
     cached_at = float(cfg.get("update_checked_at") or 0.0)
     cached_ver = str(cfg.get("update_latest") or "")
     cached_url = str(cfg.get("update_url") or "")
-    if not force and cached_at > 0 and (now - cached_at) < CHECK_INTERVAL_S:
+    # ★ 0.5.29: 时钟回拨(cached_at 在未来)时 (now-cached_at) 为负恒 < 间隔 →
+    #   永远命中缓存再也不检查; 负间隔视为过期
+    if not force and cached_at > 0 and 0 <= (now - cached_at) < CHECK_INTERVAL_S:
         if not cached_ver:
             return None                     # 上次查过, 没有可用结果
         return {

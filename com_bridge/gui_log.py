@@ -35,13 +35,24 @@ import time
 #     为什么不直接 rename: 日志文件此刻正被 fd 1/2 打开, Windows 上
 #     重命名打开中的文件会失败(共享冲突); 而"复制一份 + 把 fd 截断"
 #     不需要改文件名, 也就不会被占用卡住。
-MAX_LOG_BYTES = int(os.environ.get("COM_BRIDGE_LOG_MAX") or 8 * 1024 * 1024)
+def _env_max_log_bytes() -> int:
+    """★ 0.5.29: 环境变量非法值以前在 import 期抛 ValueError → GUI 直接起不来。"""
+    default = 8 * 1024 * 1024
+    try:
+        v = int(os.environ.get("COM_BRIDGE_LOG_MAX") or default)
+        return v if v > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+MAX_LOG_BYTES = _env_max_log_bytes()
 KEEP_SNAPSHOTS = 3          # 保留 .1/.2/.3 三份
 SNAPSHOT_TAIL = 512 * 1024  # 每份快照只留末尾 512KB
 ROTATE_INTERVAL_S = 30.0
 
 _rotate_thread: "threading.Thread | None" = None
 _live_path: "str | None" = None
+_installed_once = False
 
 
 def _log_dir() -> str:
@@ -174,14 +185,18 @@ class _TimestampedStream:
             self._buf += s
             while "\n" in self._buf:
                 line, self._buf = self._buf.split("\n", 1)
-                ts = time.strftime("%H:%M:%S") + f".{int(time.time() * 1000) % 1000:03d}"
+                _t = time.time()
+                ts = (time.strftime("%H:%M:%S", time.localtime(_t))
+                      + f".{int(_t * 1000) % 1000:03d}")
                 self._inner.write(f"{ts}  {line}\n")
         return len(s)
 
     def flush(self) -> None:
         with self._lock:
             if self._buf:
-                ts = time.strftime("%H:%M:%S") + f".{int(time.time() * 1000) % 1000:03d}"
+                _t = time.time()
+                ts = (time.strftime("%H:%M:%S", time.localtime(_t))
+                      + f".{int(_t * 1000) % 1000:03d}")
                 self._inner.write(f"{ts}  {self._buf}\n")
                 self._buf = ""
             try:
@@ -212,11 +227,16 @@ def install() -> str | None:
     在 GUI 进程**最早期**调用一次(比如 cli.main 的 gui 分支开头)。
     console 版 exe 不需要也不受影响(只有 stdout 无效时才重定向)。
     """
+    # ★ 0.5.29: 幂等 —— --hookdiag 会在 cli 已 install 之后再调一次(会再写分隔行、
+    #   再包一层 _TimestampedStream)
+    global _live_path, _installed_once
+    if _installed_once:
+        return _live_path
+    _installed_once = True
     # 已有有效的控制台就不动它(console 版要保留实时输出)
     if sys.stdout is not None and sys.stdout.isatty():
         return None
     try:
-        global _live_path
         path = os.path.join(_log_dir(), "com-bridge-gui.log")
         # ★ 0.5.23: _live_path 不能在 dup2 **之前**设 —— 否则这里的 rotate_if_big
         #   会走 _truncate_live → os.ftruncate(1, 0) 截的是调用方原来的 stdout

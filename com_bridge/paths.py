@@ -118,8 +118,20 @@ def migrate_from_legacy() -> None:
             # ★ 0.5.23: 先写临时文件再 os.replace —— 之前直接 copy2, 拷贝中途
             #   断电会留半个 config.json(之后 load 解析失败 → 记住的角色/IP 全丢)。
             import shutil
-            tmp = dst + ".tmp"
-            shutil.copy2(src, tmp)
-            os.replace(tmp, dst)
+            import tempfile
+            # ★ 0.5.29: 固定名 ".tmp" 在两个进程同时首次启动时会互相写坏;
+            #   用 mkstemp 唯一名 + 失败清理
+            fd, tmp = tempfile.mkstemp(prefix="config.", suffix=".tmp",
+                                       dir=os.path.dirname(dst) or ".")
+            os.close(fd)
+            try:
+                shutil.copy2(src, tmp)
+                os.replace(tmp, dst)
+            except OSError:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                raise
     except OSError:
         pass

@@ -912,6 +912,11 @@ class RawInputListener(threading.Thread):
         self._ready = threading.Event()
         self._rid = RAWINPUTDEVICE()
         self._running = False
+        # ★ 0.5.29: 独立的停止事件 —— stop() 可能在 run() 初始化完成前被调用,
+        #   以前 stop 只置 _running=False, run 随后又无条件写回 True → 停止丢失
+        self._stopped = threading.Event()
+        self._cleaned = False
+        self.last_error: str | None = None
         self._proc_ref = WNDPROC(self._wnd_proc)   # 常驻, 防 GC
         # ★★★ register_keyboard=False: **不注册键盘 RawInput**。
         #
@@ -1068,7 +1073,8 @@ class RawInputListener(threading.Thread):
 
         if rk.VKey == 0xFF:
             return
-        ts = time.monotonic_ns() // 1000
+        from .clock import now_us
+        ts = now_us()
         flags = 0
         if rk.Flags & RI_KEY_BREAK:
             flags |= KEY_UP
@@ -1090,6 +1096,25 @@ class RawInputListener(threading.Thread):
             return f"ComBridgeRawInputSink{cls._class_seq}"
 
     def run(self) -> None:
+        """线程入口: 初始化失败的清理也归这里(0.5.29)。"""
+        try:
+            self._init_and_loop()
+        except Exception as exc:  # noqa: BLE001
+            # ★ 0.5.29: 以前 CreateWindowExW/RegisterRawInputDevices 失败直接抛 →
+            #   窗口类/窗口泄漏、_ready 永不 set(wait_ready 白等 2s)
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            try:
+                self._cleanup_raw()
+            except Exception:  # noqa: BLE001
+                pass
+            self._ready.set()
+            raise
+
+    def _init_and_loop(self) -> None:
+        global _RAW_LIVE
+        if self._stopped.is_set():
+            self._ready.set()
+            return
         self._class_name = self._new_class_name()
         wc = WNDCLASSW()
         wc.lpfnWndProc = self._proc_ref
@@ -1111,37 +1136,42 @@ class RawInputListener(threading.Thread):
         self._rid.usUsage = 0x02       # mouse
         self._rid.dwFlags = RIDEV_INPUTSINK
         self._rid.hwndTarget = self._hwnd
-        if not user32.RegisterRawInputDevices(byref(self._rid), 1,
-                                              ctypes.sizeof(RAWINPUTDEVICE)):
-            raise OSError("RegisterRawInputDevices(mouse) 失败")
-        if self.register_keyboard:
-            self._rid.usUsage = 0x06       # keyboard
+        # ★ 0.5.29: 注册 + 计数 与 _cleanup_raw 的 计数 + 全局 REMOVE 放在同一把
+        #   锁里 —— 否则旧监听器在"减到 0"后做 REMOVE 之前, 新监听器已注册完,
+        #   旧线程把新注册也注销掉(新监听器再也收不到 WM_INPUT)
+        with _RAW_LIVE_LOCK:
             if not user32.RegisterRawInputDevices(byref(self._rid), 1,
                                                   ctypes.sizeof(RAWINPUTDEVICE)):
-                raise OSError("RegisterRawInputDevices(keyboard) 失败")
-        else:
-            # ★ 显式**注销**键盘 RawInput(不只是"不注册")。
-            #   为什么要 REMOVE: RIDEV_INPUTSINK 是**按 hwndTarget 持久**的,
-            #   若同进程更早的监听器注册过键盘(热重载/自环测试/重复启动),
-            #   单纯"这次不注册"并不会撤销那条旧注册 —— 冲突会继续存在。
-            #   显式 REMOVE 保证无论之前状态如何, 键盘都不再走 RawInput。
-            stale = RAWINPUTDEVICE()
-            stale.usUsagePage = 0x01
-            stale.usUsage = 0x06
-            stale.dwFlags = RIDEV_REMOVE
-            stale.hwndTarget = None
-            user32.RegisterRawInputDevices(byref(stale), 1,
-                                           ctypes.sizeof(RAWINPUTDEVICE))
-        global _RAW_LIVE
-        with _RAW_LIVE_LOCK:
+                raise OSError("RegisterRawInputDevices(mouse) 失败")
+            if self.register_keyboard:
+                self._rid.usUsage = 0x06       # keyboard
+                if not user32.RegisterRawInputDevices(byref(self._rid), 1,
+                                                      ctypes.sizeof(RAWINPUTDEVICE)):
+                    raise OSError("RegisterRawInputDevices(keyboard) 失败")
+            elif _RAW_LIVE == 0:
+                # ★ 显式**注销**键盘 RawInput(不只是"不注册")。
+                #   为什么要 REMOVE: RIDEV_INPUTSINK 是**按 hwndTarget 持久**的,
+                #   若同进程更早的监听器注册过键盘(热重载/自环测试/重复启动),
+                #   单纯"这次不注册"并不会撤销那条旧注册 —— 冲突会继续存在。
+                #   ★ 0.5.29: 仅当进程里没有别的监听器时才 REMOVE(否则误删别人的)
+                stale = RAWINPUTDEVICE()
+                stale.usUsagePage = 0x01
+                stale.usUsage = 0x06
+                stale.dwFlags = RIDEV_REMOVE
+                stale.hwndTarget = None
+                user32.RegisterRawInputDevices(byref(stale), 1,
+                                               ctypes.sizeof(RAWINPUTDEVICE))
             _RAW_LIVE += 1
             self._raw_counted = True
         self._running = True
         self._ready.set()
+        if self._stopped.is_set():
+            self._cleanup_raw()
+            return
 
         msg = wintypes.MSG()
         try:
-            while self._running:
+            while self._running and not self._stopped.is_set():
                 r = user32.GetMessageW(byref(msg), None, 0, 0)
                 if r == 0 or r == -1:
                     break
@@ -1156,24 +1186,28 @@ class RawInputListener(threading.Thread):
         # ★ 0.5.28: RIDEV_REMOVE 是**全局**注销(hwndTarget=None) —— 若同进程已有
         #   新的监听器注册好了(切换角色时), 直接 REMOVE 会把新的也注销掉。
         #   进程内引用计数: 只有最后一个监听器退出时才 REMOVE。
+        # ★ 0.5.29: REMOVE 本体也放进锁内(与注册互斥); 且幂等(重复调用直接返回)
+        if getattr(self, "_cleaned", False):
+            return
+        self._cleaned = True
         global _RAW_LIVE
         with _RAW_LIVE_LOCK:
             if getattr(self, "_raw_counted", False):
                 self._raw_counted = False
                 _RAW_LIVE = max(0, _RAW_LIVE - 1)
             last = _RAW_LIVE == 0
-        if last:
-            try:
-                for usage in (0x02, 0x06):
-                    u = RAWINPUTDEVICE()
-                    u.usUsagePage = 0x01
-                    u.usUsage = usage
-                    u.dwFlags = RIDEV_REMOVE
-                    u.hwndTarget = None
-                    user32.RegisterRawInputDevices(byref(u), 1,
-                                                   ctypes.sizeof(RAWINPUTDEVICE))
-            except Exception:  # noqa: BLE001
-                pass
+            if last:
+                try:
+                    for usage in (0x02, 0x06):
+                        u = RAWINPUTDEVICE()
+                        u.usUsagePage = 0x01
+                        u.usUsage = usage
+                        u.dwFlags = RIDEV_REMOVE
+                        u.hwndTarget = None
+                        user32.RegisterRawInputDevices(
+                            byref(u), 1, ctypes.sizeof(RAWINPUTDEVICE))
+                except Exception:  # noqa: BLE001
+                    pass
         try:
             hwnd = getattr(self, "_hwnd", None)
             if hwnd:
@@ -1192,6 +1226,7 @@ class RawInputListener(threading.Thread):
             pass
 
     def stop(self) -> None:
+        self._stopped.set()          # ★ 0.5.29: 独立停止事件(不怕 run 写回 _running)
         self._running = False
         if self._hwnd:
             user32.PostMessageW(self._hwnd, 0x0012, 0, 0)  # WM_QUIT

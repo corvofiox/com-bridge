@@ -370,12 +370,15 @@ class LowLevelHook:
                 # ★ 逃生键优先于普通转发: 用户已经喊停了, 别再往副机送键
                 if self._panic_pending:
                     self._panic_pending = False
+                    # ★ 0.5.29: clear 必须在 _on_panic() **之前** —— _on_panic →
+                    #   set_relay(False) 会把仍按住的键补发 KEY_UP 入队, 以前紧跟着
+                    #   clear() 把这些补齐的松开全清掉 → 副机 Ctrl/Alt 永久卡住
                     try:
-                        self._on_panic()
+                        self._key_queue.clear()   # 丢弃积压的按键
                     except Exception:  # noqa: BLE001
                         pass
                     try:
-                        self._key_queue.clear()   # 丢弃积压的按键
+                        self._on_panic()
                     except Exception:  # noqa: BLE001
                         pass
                 while True:
@@ -494,9 +497,16 @@ class LowLevelHook:
             pending = list(self._relayed_down.items())
             self._relayed_down.clear()
             if self._on_key_event is not None:
-                for vk, scan in pending:
+                for vk, val in pending:
                     try:
-                        self._enqueue_key(EV_KEY, KEY_UP, vk, scan, 0, now_us())
+                        # ★ 0.5.29: 记录里还要带 KEY_EXTENDED(扩展键的 up 不带 E0
+                        #   会释放成另一个键); 兼容老的 int 形式
+                        if isinstance(val, tuple):
+                            scan, ext = val
+                        else:
+                            scan, ext = val, False
+                        fl = KEY_UP | (KEY_EXTENDED if ext else 0)
+                        self._enqueue_key(EV_KEY, fl, vk, scan, 0, now_us())
                     except Exception:  # noqa: BLE001
                         break
 
@@ -557,7 +567,7 @@ class LowLevelHook:
         """
         if not self.installed:
             return None
-        before = self.stats["injected_passed"]
+        before = self.stats.get("kbd_injected_passed", 0)
         try:
             from .input import InputInjector
             # 用带 TAG 的注入: 回调里 TAG 分支在 relay/放行判定**之前**,
@@ -575,7 +585,7 @@ class LowLevelHook:
             return None                          # 注入失败: 判据不可用
         deadline = time.monotonic() + 0.5
         while time.monotonic() < deadline:
-            if self.stats["injected_passed"] > before:
+            if self.stats.get("kbd_injected_passed", 0) > before:
                 return True
             time.sleep(0.01)
         return False
@@ -653,6 +663,10 @@ class LowLevelHook:
                     pass
             if extra == InputInjector.TAG:
                 self.stats["injected_passed"] += 1
+                # ★ 0.5.29: 单独的键盘计数 —— 以前探针看 injected_passed, 但鼠标钩子
+                #   的 TAG 注入(±1px 抖动)也加这个数 → 键盘钩子死了探针仍报"可达"
+                self.stats["kbd_injected_passed"] = \
+                    self.stats.get("kbd_injected_passed", 0) + 1
                 return user32.CallNextHookEx(None, code, wparam, lparam)
             if self._relay and info.vkCode not in PASSTHROUGH_VKS:
                 self.stats["kbd_eaten"] += 1
@@ -683,7 +697,9 @@ class LowLevelHook:
                             if flags & KEY_UP:
                                 self._relayed_down.pop(vk, None)
                             else:
-                                self._relayed_down[vk] = info.scanCode & 0xFFFF
+                                self._relayed_down[vk] = (
+                                    info.scanCode & 0xFFFF,
+                                    bool(info.flags & LLKHF_EXTENDED))
                         except Exception:  # noqa: BLE001
                             pass
                         self._enqueue_key(
@@ -698,10 +714,15 @@ class LowLevelHook:
     # -- 线程 ----------------------------------------------------------
 
     def _run(self) -> None:
-        self._thread_id = kernel32.GetCurrentThreadId()
-        # 线程要先有消息队列, SetWindowsHookEx 才能把钩子挂到它上面
+        # ★ 0.5.29: 先建消息队列再发布 _thread_id —— 以前先发布, stop() 立刻
+        #   PostThreadMessageW 会因线程队列未建立而失败(且未查返回值)→ 停不掉
         msg = wintypes.MSG()
         user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_NOREMOVE)
+        self._thread_id = kernel32.GetCurrentThreadId()
+        if self._stop.is_set():
+            self.installed = False
+            self._ready.set()
+            return
 
         self._mouse_ref = _HOOKPROC(self._mouse_proc)
         self._kbd_ref = _HOOKPROC(self._kbd_proc)
@@ -721,6 +742,11 @@ class LowLevelHook:
 
         self.installed = True
         self._ready.set()
+        if self._stop.is_set():
+            # ★ 0.5.29: 钩子刚装上时 stop() 已来过(它没等到队列) → 立刻卸载退出
+            self.installed = False
+            self._unhook()
+            return
 
         # ★ 线程消息(PostThreadMessageW 投递的消息 hwnd 为 NULL, 不会被
         #   DispatchMessageW 路由到窗口过程)必须**显式分派**: 这是把
