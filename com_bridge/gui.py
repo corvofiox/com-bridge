@@ -113,6 +113,8 @@ def _fmt_num(v) -> str:
         return str(v)
     if not math.isfinite(f):           # ★ 0.5.23: nan/inf 不能 int() 崩掉界面构建
         return str(v)
+    if abs(f) >= 1e15:                 # ★ 0.5.30: 1e300 走 int() 变 300 位数字串
+        return f"{f:g}"
     try:
         return str(int(f)) if f == int(f) else str(v)
     except (ValueError, OverflowError):
@@ -196,7 +198,7 @@ class ComBridgeGui:
         #   (否则托盘/启动报错的关键信息会被丢弃, 见 _poll 的说明)
         self._log_backlog: list[str] = []
         self._init_tray()
-        if self._start_hidden:
+        if self._start_hidden and getattr(self, "_tray", None) is not None:
             # 必须在 mainloop 之前 withdraw: 否则窗口会闪一下再消失
             try:
                 self.root.withdraw()
@@ -204,6 +206,10 @@ class ComBridgeGui:
                 pass
             self._put_log("[gui] 静默启动(开机自启): 主窗口不显示, "
                             "服务在托盘运行; 左键托盘图标可随时打开窗口")
+        elif self._start_hidden:
+            # ★ 0.5.30: 静默启动但托盘没建成 → 必须把窗口显示出来, 否则进程彻底
+            #   无可达入口(无窗口无图标, 只能任务管理器杀)
+            self._put_log("!! 静默启动但托盘未就绪 → 显示主窗口")
             try:
                 from . import gui_log
                 gui_log.write_line("[gui] 静默启动(--autostart): 窗口不显示")
@@ -891,7 +897,10 @@ class ComBridgeGui:
     def _on_start(self) -> None:
         # ★ 0.5.23: 启动中(已有 _pending_role)也要挡住 —— 之前只判 _role(启动完成
         #   后才赋值), 启动期间的第二次点击会并行起第二个 Server/Agent 抢端口/钩子。
-        if self._role is not None or self._pending_role is not None:
+        # ★ 0.5.30: 同步置的 _pending_kind == "start"(worker 尚未赋值 _pending_role
+        #   前)也要挡 —— 否则 700ms 自动重连/托盘重复点会起第二个角色抢端口
+        if (self._role is not None or self._pending_role is not None
+                or self._pending_kind == "start"):
             return
         role_kind = self._role_var.get()
         is_agent = role_kind == "agent"
@@ -974,8 +983,9 @@ class ComBridgeGui:
                             role.stop()
                         except BaseException:
                             pass
+                    if self._pending_role is role:
+                        self._pending_role = None   # ★ 0.5.30: 代次已变也要清
                     if gen == self._role_gen:
-                        self._pending_role = None
                         self._ui_queue.put(("cancelled", None))
                     return
                 # 这里必须用 BaseException 并保证通知一定会发出:
@@ -997,8 +1007,9 @@ class ComBridgeGui:
                         role.stop()
                     except BaseException:
                         pass
+                if self._pending_role is role:
+                    self._pending_role = None       # ★ 0.5.30: 代次已变也要清
                 if gen == self._role_gen:
-                    self._pending_role = None
                     self._ui_queue.put(("error", detail))
                 return
             if gen != self._role_gen:         # ★ 0.5.28: 过期 worker 别动 UI 状态
@@ -1518,9 +1529,18 @@ class ComBridgeGui:
                     pass
                 # 注册发生在提权子进程里, 父进程的 task_exists 缓存不会
                 # 自己更新 —— 必须在这里作废(见 elevated.task_exists 的说明)。
-                elevated.invalidate_task_cache()
-                self._refresh_elev_state()
-                self._refresh_admin_autostart_state()
+                # ★ 0.5.30: worker 里 import 失败时 elevated 未绑定 —— done() 自己
+                #   try import, 且整段兜异常(否则 Tk 回调抛错, 界面停在"处理中")
+                try:
+                    from . import elevated as _el
+                    _el.invalidate_task_cache()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    self._refresh_elev_state()
+                    self._refresh_admin_autostart_state()
+                except Exception:  # noqa: BLE001
+                    pass
 
             self._post_ui(done)
 
@@ -1769,6 +1789,11 @@ class ComBridgeGui:
         kind = self._pending_kind
         self._clear_pending()
         self._set_state(f"{'启动' if kind == 'start' else '停止'}超时(>20s), 已复位")
+        try:
+            self._set_hero_state("idle")     # ★ 0.5.30: 超时复位后胶囊/按钮色一起回 idle
+            self._sync_tray(False)           # 托盘也不能还显示运行中/等待主电脑
+        except Exception:  # noqa: BLE001
+            pass
         # ★ 0.5.27: 用 _put_log(非阻塞, 满了就丢) —— _log_q.put_nowait 在队列满时
         #   会抛 queue.Full, 后半段按钮复位代码就整段跳过了
         try:
@@ -1845,7 +1870,8 @@ class ComBridgeGui:
                 f"漂移比 {ratio:.6f} / 丢包 {lost}"
                 + (f" / 流重同步 {resync} 次" if resync else ""),
                 1 if level_ok else 2)
-            if role._listener is not None:
+            listener = role._listener
+            if listener is not None:
                 outside = bool(role._edge and role._edge.is_outside)
                 state = "已交给副电脑" if outside else "在本机"
                 tx = role._input_tx
@@ -1855,7 +1881,7 @@ class ComBridgeGui:
                     if getattr(tx, "failed", 0):
                         txinfo += f" 失败 {tx.failed}"
                     txinfo += f" -> {tx.addr[0]}"
-                ld = role._listener.diag()
+                ld = listener.diag()
                 # ★★★ 2026-10-21 用户指出: "键盘已经改了, 不是 raw input 了,
                 #   这个数据是不是也该同步修改?"
                 #   查实: 主电脑确实以 register_keyboard=False 启动
@@ -1867,7 +1893,7 @@ class ComBridgeGui:
                 #   旧文案一律写"原始输入 N 鼠标/M 键盘", 那个 M 恒为 0,
                 #   既误导(以为键盘也走 RawInput 且坏了)又重复。
                 #   现在按**实际采集路径**生成文案。
-                if getattr(role._listener, "register_keyboard", False):
+                if getattr(listener, "register_keyboard", False):
                     src = f"原始输入 {ld['mouse']} 鼠标/{ld['key']} 键盘"
                 else:
                     src = f"原始输入 {ld['mouse']} 鼠标 · 键盘走低级钩子"
@@ -2211,6 +2237,13 @@ class ComBridgeGui:
                 except Exception:  # noqa: BLE001
                     pass
                 self._tray = None
+            else:
+                # ★ 0.5.30: TrayIcon.start() 把 running 置 True 表示"线程活了", 而
+                #   菜单用同一个 running 判"启动/停止服务" → 需立刻用真实服务态覆写
+                try:
+                    self._sync_tray(False)
+                except Exception:  # noqa: BLE001
+                    pass
         except Exception as exc:  # noqa: BLE001
             self._tray = None
             self._put_log(f"!! 托盘创建失败: {exc}")

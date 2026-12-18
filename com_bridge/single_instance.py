@@ -91,6 +91,9 @@ def acquire() -> bool:
         kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL,
                                           wintypes.LPCWSTR]
         kernel32.GetLastError.restype = wintypes.DWORD
+        # ★ 0.5.30: 先清零线程 last-error —— 调用前残留的 183(如同线程早先被忽略的
+        #   makedirs)会让 CreateMutexW 之后读到的 ERROR_ALREADY_EXISTS 是假阳性
+        kernel32.SetLastError(0)
         h = kernel32.CreateMutexW(None, False, MUTEX_NAME)
         if not h:
             # 创建失败(极罕见): 保守允许启动, 不让用户完全用不了

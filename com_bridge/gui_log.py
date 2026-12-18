@@ -75,8 +75,17 @@ def snapshot_and_truncate(path: str, keep: int = KEEP_SNAPSHOTS,
             size = f.tell()
             if size <= 0:
                 return 0
-            f.seek(max(0, size - tail))
+            start = max(0, size - tail)
+            f.seek(start)
             data = f.read()
+            if start > 0 and data:
+                # ★ 0.5.30: 按字节截断会切在 UTF-8 多字节字符/半行中间 → 从第一个
+                #   换行符之后开始(找不到换行就丢弃不完整的 UTF-8 序列)
+                nl = data.find(b"\n")
+                if 0 <= nl < len(data) - 1:
+                    data = data[nl + 1:]
+                else:
+                    data = data.decode("utf-8", errors="ignore").encode("utf-8")
     except OSError:
         return 0
     # 旧快照顺移: .(keep-1) -> .keep, ..., .1 -> .2 (最老的丢掉)
@@ -232,10 +241,14 @@ def install() -> str | None:
     global _live_path, _installed_once
     if _installed_once:
         return _live_path
-    _installed_once = True
     # 已有有效的控制台就不动它(console 版要保留实时输出)
-    if sys.stdout is not None and sys.stdout.isatty():
-        return None
+    if sys.stdout is not None:
+        try:
+            if sys.stdout.isatty():
+                _installed_once = True
+                return None
+        except Exception:  # noqa: BLE001  ★ 0.5.30: 已关闭/自定义流缺 isatty 别崩
+            pass
     try:
         path = os.path.join(_log_dir(), "com-bridge-gui.log")
         # ★ 0.5.23: _live_path 不能在 dup2 **之前**设 —— 否则这里的 rotate_if_big
@@ -267,6 +280,7 @@ def install() -> str | None:
                 2, "w", encoding="utf-8", errors="replace", buffering=1,
                 closefd=False))
         _start_rotator(path)
+        _installed_once = True          # ★ 0.5.30: 只有成功才标已装(失败可重试)
         return path
     except OSError:
         return None

@@ -110,6 +110,8 @@ class ClipboardSync:
         # -- 文件优先: 复制文件时剪贴板里往往还带着路径文本, 混发没意义 --
         if self._on_files is not None:
             paths = cb.sample_files()
+            if paths is None:
+                return          # ★ 0.5.30: 剪贴板打不开 → 下轮重试, 别提交 seq
             if paths:
                 # ★ 0.5.28: seq 等回调成功后再提交(见下); 失败留待下一轮重试
                 self._send_files(paths, seq)

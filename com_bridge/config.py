@@ -117,6 +117,13 @@ def save(cfg: dict) -> bool:
     返回是否成功 —— 失败时调用方可以决定是否提示用户,
     但**绝不抛异常**: 配置写不进去不该让程序崩。
     """
+    # ★ 0.5.30: 公开 save() 之前没拿 _LOCK(内部调用方恰好持锁) —— 直接调用与
+    #   load()/另一 save() 并发时 os.replace 会因读句柄 PermissionError 静默丢状态
+    with _LOCK:
+        return _save_unlocked(cfg)
+
+
+def _save_unlocked(cfg: dict) -> bool:
     try:
         path = config_path()
         payload = dict(_DEFAULTS)

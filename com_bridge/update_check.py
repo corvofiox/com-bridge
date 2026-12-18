@@ -43,13 +43,12 @@ def parse_version(text: str) -> tuple[int, ...]:
         return ()
     # ★ 0.5.27: 先砍掉预发布/构建后缀(-beta1 / +build) —— 以前把后缀里的数字
     #   也收进元组, 0.4.6-beta1 → (0,4,6,1) 反而比正式版 (0,4,6) 大
-    head = re.split(r"[-+]", str(text).strip(), 1)[0]
-    nums = re.findall(r"\d+", head)
-    if not nums:
-        # ★ 0.5.29: 不再对整串兜底 —— head 没数字的 tag(nightly-20261218 / -beta1)
-        #   以前被解析成 (1,)/(20261218,) → 比正式版"大" → 假更新提示
+    # ★ 0.5.30: 锚定**前导点分数字**(v0.5.29 形式), 不再切 -/+ 后捞所有数字:
+    #   "v1.2.3rc1" 以前 → (1,2,3,1) 比 1.2.3 大; "2026-12-18" → (2026,) 也大
+    m = re.match(r"[vV]?\s*(\d+(?:\.\d+)+)", str(text).strip())
+    if not m:
         return ()
-    return tuple(int(n) for n in nums[:4])
+    return tuple(int(x) for x in m.group(1).split(".")[:4])
 
 
 def is_newer(candidate: str, current: str = __version__) -> bool:

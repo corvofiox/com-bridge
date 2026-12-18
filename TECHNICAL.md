@@ -889,3 +889,58 @@ python -m com_bridge.cli selfcheck
       修饰键快照松开、主题切换保留未保存输入、托盘等待态菜单、提权父超时等留待后续。
     * 回归锁: tests/test_review_fixes_0_5_29.py(6 项) + 更新 test_bugfix_three(源码检查走
       _init_and_loop)/test_clipboard_sync(接线检查走 unlocked)。全量 1067 passed / 1 skipped / 1 环境性 tray。
+
+72. **0.5.30: 第四轮全量审查(从零通读, 2026-12-18)**。
+    * 6 个子代理各自从第 1 行通读分区(同 0.5.29 口径, 不带上下文), 核对后修:
+      clip_transfer: `note_injected_key` 补左右修饰键 VK(0xA2/0xA3/0xA0/0xA1/0x5C —— 主机
+      转发来的左 Ctrl 是 0xA2, 0.5.29 只认 0x11/0x5B → 吞键/自动补发失效)、`_keys_now`
+      同补; K_CLIP_END 暂存 items 到 K_DONE 合并 FMT_FILES **一次** apply 并检查返回值
+      (失败回 ACK 0x00 + 清 _PENDING 登记 + 删目录; 修复 apply 失败仍 ACK 成功/文件覆盖
+      文本); clip_total 校验; 清单上限用 self.max_files; collect_sources 剪 junction/
+      symlink 并按上限提前停; push_clipboard 先 open_shared_read 再发 K_FILE_START;
+      `_maybe_auto_paste` 排除 rendered + until 到期; 交付成功时 disarm; Outbox clear
+      移到 pop 之前; socket 异常路径...
+      clipboard: TEXT/HTML 按 LF 口径先判 MAX_TEXT 再转 CRLF(修复大文本被跳过还清空
+      剪贴板); normalise_dib 接受 V4/V5 BI_BITFIELDS; sample_files() 打开失败返回 None;
+      clipboard_sync 遇 None 不提交 seq; note_self_write 挪到 apply 成功之后(否则
+      _self_write_seq 记的是写入前序列号, 宽限兜底死代码)。
+      audio: write() 的 memmove 失败用 ReleaseBuffer(0,0)、ReleaseBuffer 失败只回填未提交
+      尾部(修复已提交帧重复写); Resampler.process ratio 夹 [0.5,2.0]; JitterBufferController
+      改位置式 PI(基准 + kp*e + 积分, 修复双重积分过冲); GetMixFormat 的 CoTaskMem 用
+      try/finally 释放(Initialize 抛错也释放)。
+      transport: `_recv_line` EOF 抛 ConnectionError(不再被当空行); 三类 run() 在 stop
+      先于 run 时不再私自重绑; client_caps 必须 dict; InputReceiver 停止退出时丢弃
+      _pending(别在释放残留键之后又注入 down)。
+      hook: `_relayed_down` 键改 (vk, ext) 并在 `_relay_lock` 下与 set_relay(False)
+      快照/清空互斥(修复赛跑导致副机先收 up 又收 down 卡键); worker finally 排空队列
+      (stop 时补发的 KEY_UP 不再被丢)。
+      cursor: `_do_show` 仅当前台仍是 hider 才把焦点还给 prev(刹车时不再把全屏程序顶出黑屏);
+      刹车路径清 _stolen_foreground。
+      input: `_wnd_proc` 整体 try/except + DefWindowProc; `_safe_emit` 逐事件隔离;
+      MOUSEMOVE_ABSOLUTE 相对上次绝对坐标折算像素位移(RDP/数位板/触屏); 键盘注册失败时
+      回滚注销刚注册的鼠标 RawInput。
+      server/agent: `_clip_ensure_lock` 改 __init__ 预建(惰性建仍有竞态);
+      _ensure_input_tx/_ensure_clipboard/_on_client_connect 入口查 _stop; watchdog/session
+      guard 提到 _ensure_clipboard 之前; `_last_peer_heartbeat` 新建连接重置; 心跳覆盖分支
+      用最新 _input_tx.addr 重跑直连优先; hook 重装计数加 0.5s 限频 + 重装成功
+      (reinstalls 增长)清零 + 新穿越清 _pin_fallback(修复几个事件就永久退化钉住);
+      _acquire_control hide 后再复查一次; `_resync_loop` 存活分支失败去掉多余 wait;
+      agent start() 后半段多点 _abort_if_stopped(调用 self.stop + HostWaitCancelled);
+      EV_MOUSE_MODS 按完整状态同步(缺位即松开, 修复 Shift 永久卡住); stop() 先停
+      _input_rx 再 join。
+      gui/tray: `_init_tray` 成功后 `_sync_tray(False)`(覆写 TrayIcon.running=True 的
+      线程存活语义, 修复菜单一开始只有"停止服务"); 看门狗超时补 _set_hero_state("idle")
+      + _sync_tray(False); 静默启动但托盘失败时显示主窗口; `_on_start` 守卫加
+      `_pending_kind == "start"`; collect_status 用局部 listener; worker except 分支清
+      _pending_role; done() 自己 try import elevated; `_fmt_num` 对 >=1e15 用 :g。
+      misc: update_check parse_version 锚定点分数字(v1.2.3rc1/日期 tag 不再误判);
+      elevated task_exists 三态(超时/失败不缓存 False)、relaunch 源码目录、
+      request_elevated 已提权分支 invalidate、_exe_path 源码优先 pythonw.exe、结果轮询
+      容错(空/OSError continue, 缺 rc= 不算成功); autostart 源码兜底改绝对
+      launch_gui.py; single_instance SetLastError(0) 后再 CreateMutexW; gui_log 快照按
+      行/UTF-8 边界截断、isatty 容错、成功才标 _installed_once; config.save 加 _LOCK;
+      paths ENV 目录 abspath、迁移用 copyfile 不带只读属性。
+    * 明确未改(记录): 24-bit WASAPI 全链、音频诊断计数口径、ClockRateEstimator 无锁读、
+      各 UI DPI 缩放/窗口夹屏、运行中切角色、日志窗口 pending 截断、主题切换保输入、
+      提权到另一用户、品牌小尺寸等。
+    * 回归锁: tests/test_review_fixes_0_5_30.py(7 项); 全量 1074 passed / 1 skipped / 1 env tray。

@@ -78,10 +78,15 @@ def _base_command() -> str:
     if os.path.exists(dist_exe):
         return f'"{dist_exe}"'
     # 再退一步: pythonw 跑模块(仅开发机可用)
+    # ★ 0.5.30: `-m com_bridge.gui` 的 sys.path[0] 是 cwd, 而 Run 键的 cwd 不是仓库根
+    #   → ModuleNotFoundError。改用绝对路径的 launch_gui.py(脚本目录自动上 sys.path)
     exe = sys.executable
-    pyw = exe.replace("python.exe", "pythonw.exe")
+    pyw = os.path.join(os.path.dirname(exe), "pythonw.exe")
     if os.path.exists(pyw):
         exe = pyw
+    launch = os.path.join(os.path.dirname(here), "launch_gui.py")
+    if os.path.exists(launch):
+        return f'"{exe}" "{launch}"'
     return f'"{exe}" -m com_bridge.gui'
 
 

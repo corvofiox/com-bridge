@@ -287,6 +287,9 @@ class Agent:
         #   (b) 心跳超时(对端疑似失联)。
         #   键: (vk, extended); 鼠标: 1..5。value 记 down 时的时间戳(诊断用)。
         self._down_keys: dict[tuple[int, bool], float] = {}
+        # ★ 0.5.30: 由 EV_MOUSE_MODS 快照按下的修饰键 —— 下次快照对应位清零时必须
+        #   松开(以前只按下不松开, Shift/Ctrl 永远卡在副机直到重连)
+        self._snapshot_mods: set = set()
         self._down_buttons: dict[int, float] = {}
         self._down_guard_lock = threading.Lock()
         # ★ 等待主电脑的实时状态(给 GUI 显示, 也给测试断言):
@@ -530,12 +533,24 @@ class Agent:
             self._control = None
             raise HostWaitCancelled("等待主电脑期间被取消")
 
+        def _abort_if_stopped() -> None:
+            """★ 0.5.30: start() 后半段要反复复查 _stop —— stop() 可能早跑完(那时
+            这些对象还没建, 它看不到), 否则留下静音/占端口/半死线程的僵尸角色。"""
+            if not self._stop.is_set():
+                return
+            try:
+                self.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            raise HostWaitCancelled("等待主电脑期间被取消")
+
         # 2. loopback 采集 —— 只构造对象, start() 留到采集线程内(COM 线程亲和)
         self._cap = LoopbackCapture()
 
         # 3. 本地静音(用户已接受)
         if self.mute_local:
             self._mute_local()
+        _abort_if_stopped()
 
         # 4. 发送/接收线程
         self._audio_tx = AudioSender(host)
@@ -544,6 +559,7 @@ class Agent:
         #   主机复制 -> 副机接收并写入本机剪贴板。
         if self.enable_clipboard:
             self._ensure_clipboard(host)
+        _abort_if_stopped()
         if self.enable_return:
             # on_heartbeat: 主电脑也可能反向发心跳(它同样可能位于 NAT 后,
             # 例如虚拟机网络)。收到后把**回传**目标切到实际源地址, 保证
@@ -576,6 +592,7 @@ class Agent:
             #   旧的独立 HeartbeatSender 无法满足这一点, 故改为在此循环发。
             self._start_punch_heartbeat()
 
+        _abort_if_stopped()
         cap_thread = threading.Thread(
             target=self._capture_loop, daemon=True, name="AgentCapture"
         )
@@ -1040,11 +1057,12 @@ class Agent:
             if not host:
                 break
             if alive:
+                # ★ 0.5.30: 失败后别在这里再 wait 一次 —— 真正存活时的同步已经等了
+                #   5s, 再叠 backoff(2s) 会让首次重连要 7s(半开连接 12s+), 与"每 5s
+                #   重连一次"不符
                 print(f"[agent] 控制通道断开 -> 每 "
                       f"{self.HOST_RETRY_INTERVAL_S:.0f}s 重连一次 {host}",
                       flush=True)
-                if self._stop.wait(max(0.2, backoff)):
-                    break
             # ★ 2026-10-26 改为**固定** 5s(用户: "我之前定的不是每5秒
             #   请求一次么")。原来 2->4->5 的退避, 加上 connect 自身还能阻塞
             #   5s, 实测间隔 6.5~10s。现在恒定 5s 一格, 探测超时压到 1s。
@@ -1170,18 +1188,30 @@ class Agent:
                 user32 = ctypes.windll.user32
                 mask = ev.code
                 injected = []
+                released = []
+                # ★ 0.5.30: 快照按**完整状态**处理 —— mask 里没有的位若之前是快照按下的,
+                #   现在要松开; 以前只按下不松开 → 下次无修饰键穿越后 Shift/Ctrl
+                #   永远卡在按下状态(打字全大写)
                 for flag, vk in ((MODFLAG_SHIFT, VK_SHIFT),
                                  (MODFLAG_CTRL, VK_CONTROL),
                                  (MODFLAG_ALT, VK_MENU),
                                  (MODFLAG_WIN, VK_LWIN)):
-                    if mask & flag and not (user32.GetKeyState(vk) & 0x8000):
-                        InputInjector.key(vk, 0, True)
-                        injected.append(vk)
+                    if mask & flag:
+                        if not (user32.GetKeyState(vk) & 0x8000):
+                            InputInjector.key(vk, 0, True)
+                            injected.append(vk)
+                            self._snapshot_mods.add(vk)
+                            with self._down_guard_lock:
+                                self._down_keys[(vk, False)] = time.monotonic()
+                    elif vk in self._snapshot_mods:
+                        self._snapshot_mods.discard(vk)
+                        InputInjector.key(vk, 0, False)
+                        released.append(vk)
                         with self._down_guard_lock:
-                            self._down_keys[(vk, False)] = time.monotonic()
-                if injected:
-                    print(f"[agent] 同步主电脑修饰键快照: vk={injected}",
-                          flush=True)
+                            self._down_keys.pop((vk, False), None)
+                if injected or released:
+                    print(f"[agent] 同步主电脑修饰键快照: down={injected} "
+                          f"up={released}", flush=True)
                 return
             if ev.type == EV_MOUSE_MOVE_REL and self._return_listener is not None:
                 # ★ 回传判定**只看位置**, 不看时间(照搬 Deskflow)。
@@ -1821,12 +1851,13 @@ class Agent:
         from . import clipboard as cb
         if not payload:
             return
-        if self._clip_sync is not None:
+        ok = cb.apply(payload)
+        # ★ 0.5.30: 登记挪到 apply 之后(以前记的是写入前的 seq, 自写兜底失效)
+        if ok and self._clip_sync is not None:
             try:
                 self._clip_sync.note_self_write()
             except Exception:  # noqa: BLE001
                 pass
-        ok = cb.apply(payload)
         self.stats["clip_received"] = self.stats.get("clip_received", 0) + 1
         if ok:
             # 这一行是"本机剪贴板真的写进去了"的唯一凭证 —— 用户报
@@ -1876,6 +1907,14 @@ class Agent:
     def stop(self) -> None:
         self._stop.set()
         self._lat_stop.set()
+        # ★ 0.5.30: 先停输入接收再 join/释放残留键 —— 否则 join(最多 2s/线程)期间
+        #   InputReceiver 仍在注入主机转发来的事件, 且滞后交付的 down 会出现在
+        #   _release_stuck_inputs 之后 → 退出后副机按键卡住
+        if self._input_rx is not None:
+            try:
+                self._input_rx.stop()
+            except Exception:  # noqa: BLE001
+                pass
         disable_high_res_timer()
         for t in self._threads:
             t.join(timeout=2.0)

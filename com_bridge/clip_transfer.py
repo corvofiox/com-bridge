@@ -189,7 +189,22 @@ def collect_sources(paths: list[str]) -> tuple[list[dict], int, list[str]]:
         try:
             if os.path.isdir(p):
                 root = os.path.basename(os.path.normpath(p)) or "folder"
-                for dirpath, _dirs, files in os.walk(p):
+                _isjunction = getattr(os.path, "isjunction", lambda _x: False)
+                for dirpath, dirs, files in os.walk(p):
+                    # ★ 0.5.30: Windows junction(如 Application Data 自指目录)不是
+                    #   symlink, os.walk 会一直递归下去 → 死循环/爆内存。剪掉联接/链接;
+                    #   并带上限提前止损
+                    kept = []
+                    for d in dirs:
+                        dp = os.path.join(dirpath, d)
+                        try:
+                            if os.path.islink(dp) or _isjunction(dp):
+                                warnings.append(f"跳过链接/联接目录: {dp}")
+                                continue
+                        except OSError:
+                            continue
+                        kept.append(d)
+                    dirs[:] = kept
                     for fn in files:
                         full = os.path.join(dirpath, fn)
                         try:
@@ -197,6 +212,9 @@ def collect_sources(paths: list[str]) -> tuple[list[dict], int, list[str]]:
                             add(rel, full, os.path.getsize(full))
                         except OSError as exc:
                             warnings.append(f"读不到 {full}: {exc}")
+                        if len(entries) > MAX_FILES or total > MAX_FILE_BYTES:
+                            warnings.append("已超过上限, 停止展开")
+                            return entries, total, warnings
             elif os.path.isfile(p):
                 add(os.path.basename(p), p, os.path.getsize(p))
             else:
@@ -411,6 +429,7 @@ def _on_files_marked(paths: list) -> None:
             cur = _PENDING.get(batch_dir)
             if cur is not None:
                 cur["rendered"] = True
+        _disarm_autopaste(batch_dir)     # ★ 0.5.30: 已交付, 别再自动补发 Ctrl+V
 
 
 def _on_files_rendered(paths: list) -> None:
@@ -552,10 +571,13 @@ def note_injected_key(vk: int, down: bool) -> bool:
     with _INJ_LOCK:
         if down:
             _inj_down.add(vk)
-            if vk == 0x56 and (0x11 in _inj_down or 0x5B in _inj_down):
+            # ★ 0.5.30: 低级钩子转发来的是**左右具体 VK**(0xA2 左Ctrl / 0xA3 右Ctrl /
+            #   0xA0 左Shift / 0xA1 右Shift), 0.5.29 只认 0x11/0x5B/0x10/0xA0 → 主机
+            #   转发 Ctrl+V 时 `_inj_down` 里是 0xA2 → 吞键/补发从不触发
+            if vk == 0x56 and (_inj_down & {0x11, 0xA2, 0xA3, 0x5B, 0x5C}):
                 _last_vpaste = time.monotonic()
                 swallow = _try_swallow_paste("Ctrl+V")
-            elif vk == 0x2D and (0x10 in _inj_down or 0xA0 in _inj_down):
+            elif vk == 0x2D and (_inj_down & {0x10, 0xA0, 0xA1}):
                 _last_vpaste = time.monotonic()
                 swallow = _try_swallow_paste("Shift+Insert")
         else:
@@ -635,6 +657,10 @@ def _maybe_auto_paste(batch_dir: str | None = None) -> None:
     """拉取完成后: 之前有过粘贴手势 → 前台窗口没变就补发一次 Ctrl+V。"""
     if _autopaste["until"] <= 0.0:
         return
+    if time.monotonic() > _autopaste["until"]:
+        # ★ 0.5.30: 1 小时有效期以前从没比较过 —— 挂起很久后仍会补发
+        _disarm_autopaste()
+        return
     if batch_dir is not None and _autopaste.get("batch") not in (None, batch_dir):
         return                              # ★ 0.5.27: 挂着的是别的批次
     # ★ 0.5.29: 拉完到补发之间批次可能已被取消 / 剪贴板已换成别的内容 →
@@ -643,8 +669,10 @@ def _maybe_auto_paste(batch_dir: str | None = None) -> None:
     if bd is not None:
         with _PENDING_LOCK:
             st = _PENDING.get(bd)
+            # ★ 0.5.30: 已 rendered(数据已交付 Explorer 正在粘贴) 就不能再补发,
+            #   否则同一次粘贴被执行两次
             alive = bool(st is not None and st.get("fetched")
-                         and not st.get("cancel"))
+                         and not st.get("cancel") and not st.get("rendered"))
             want = {str(x) for x in (st.get("paths") or ())} if st else set()
         cur = cb.pending_paths()
         # 剪贴板上还挂着但换成了别的路径 → 别补发; 探不到(cur 空, 如无渲染窗)
@@ -701,8 +729,8 @@ def _keys_now() -> tuple:
                 bool(g(0x01) & 0x8000),            # VK_LBUTTON
                 bool(g(0x56) & 0x8000),            # 'V'
                 bool(g(0x2D) & 0x8000),            # VK_INSERT
-                bool((g(0x11) | g(0x5B)) & 0x8000),  # Ctrl / 左Ctrl
-                bool((g(0x10) | g(0xA0)) & 0x8000))  # Shift / 左Shift
+                bool((g(0x11) | g(0x5B) | g(0xA2) | g(0xA3) | g(0x5C)) & 0x8000),  # Ctrl
+                bool((g(0x10) | g(0xA0) | g(0xA1)) & 0x8000))  # Shift
     except Exception:  # noqa: BLE001
         return (False, False, False, False, False, False)
 
@@ -874,6 +902,7 @@ def _on_files_prepare(paths: list) -> bool:
             if st2.get("fetched") and not st2.get("cancel"):
                 # ★ 0.5.28: 刚好在超时边界拉完 —— 数据已就绪, 直接给(否则这次
                 #   粘贴拿 NULL 且 worker 已经过了补发点 → 要再按一次)
+                _disarm_autopaste(batch_dir)  # ★ 0.5.30: 这次已交付, 别又自动补按
                 return True
             if st2.get("pulling") and not st2.get("cancel"):
                 # ★ 0.5.26: 还在拉 → 别让 Explorer 干等(它等不了这么久,
@@ -890,6 +919,8 @@ def _on_files_prepare(paths: list) -> bool:
                     print("[clip] 等待拉取失败/被取消 → 本次粘贴放弃", flush=True)
                 except Exception:  # noqa: BLE001
                     pass
+        if ok_wait:
+            _disarm_autopaste(batch_dir)     # ★ 0.5.30: 数据已就绪并交付本次粘贴
         return ok_wait
     return True
 
@@ -1231,6 +1262,8 @@ class ClipInbox(_BoundThread):
         cur_idx = -1
         seen_idx: set = set()          # ★ 0.5.29: 收到过 K_FILE_START 的下标
         done_idx: set = set()          # ★ 0.5.29: 完整收完(K_FILE_END)的下标
+        items_pending: dict = {}       # ★ 0.5.30: K_CLIP_END 的文本/图片, 等 K_DONE 一起写
+        clip_total: int | None = None  # ★ 0.5.30: K_CLIP_START 声明的字节数
         ok = False
         try:
             while True:
@@ -1274,19 +1307,28 @@ class ClipInbox(_BoundThread):
                         #   对端未读数据触发 RST, ACK 被冲掉, 对端只看到"中断")
                         _mtotal = sum(int(e.get("size", 0) or 0)
                                       for e in manifest)
-                        if len(manifest) > MAX_FILES:
+                        if len(manifest) > MAX_FILES or \
+                                len(manifest) > int(self.max_files):
                             self.stats["rejected"] += 1
                             self.last_error = f"文件数过多({len(manifest)})"
                             break
-                        if _mtotal > MAX_FILE_BYTES:
+                        _mlim = min(int(MAX_FILE_BYTES), int(self.max_files))
+                        if _mtotal > _mlim:
                             self.stats["rejected"] += 1
                             self.last_error = f"文件总量过大({_mtotal} 字节)"
                             break
+                    if clip_total is not None and len(clip) != clip_total:
+                        # ★ 0.5.30: 声明长度必须与实收一致(截断/超发都拒)
+                        self.last_error = (
+                            f"剪贴板长度不符(声明 {clip_total} 实收 {len(clip)})")
+                        break
                     if items:
                         print(f"[clip] 收到 {cb.describe(items)} / "
                               f"{len(clip)} 字节", flush=True)
-                        self._emit(items)
-                        self.stats["payloads"] += 1
+                        # ★ 0.5.30: 先暂存 —— 文件路径在 K_DONE 才齐, 一起写一次
+                        #   剪贴板(以前先写文本/图片, K_DONE 再 apply 文件会
+                        #   EmptyClipboard 把前面的清掉)
+                        items_pending = items
                 elif kind == K_PULL:
                     # 对端粘贴时来拉文件(0.5.16「粘贴才传」) —— 发完即止
                     self._serve_pull(conn, payload)
@@ -1375,6 +1417,9 @@ class ClipInbox(_BoundThread):
                 # ★ ACK 放到落盘/登记/emit **之后** 再发: 对端收到 ACK 就返回,
                 #   若先 ACK 再处理, 调用方立刻读 last_recv_dir / 回调时还没准备好
                 #   (0.5.16 加懒加载时暴露的竞态, 老测试也偶发)。
+                # ★ 0.5.30: 合并文本/图片与文件路径成**一次** apply, 并检查其
+                #   返回值 —— apply 失败(剪贴板被占)不能 ACK 成功丢内容
+                payload: dict = dict(items_pending)
                 if saved:
                     self.stats["file_sets"] += 1
                     self.stats["files"] += len(saved)
@@ -1385,7 +1430,7 @@ class ClipInbox(_BoundThread):
                           flush=True)
                     # 先登记(等粘贴落位后清), 再 emit(emit 里会把路径放上剪贴板)
                     register_pending_batch(batch_dir, saved)
-                    self._emit({cb.FMT_FILES: cb.pack_paths(saved)})
+                    payload[cb.FMT_FILES] = cb.pack_paths(saved)
                 elif manifest:
                     # ★ 0.5.16「粘贴才传」: 只来了清单 —— 把"将来会落地"的路径
                     #   挂上剪贴板(延迟渲染); 文件等用户粘贴时才去对端拉。
@@ -1404,7 +1449,14 @@ class ClipInbox(_BoundThread):
                               flush=True)
                         register_lazy_batch(batch_dir, paths, fid,
                                             _PEER_HOST, manifest)
-                        self._emit({cb.FMT_FILES: cb.pack_paths(paths)})
+                        payload[cb.FMT_FILES] = cb.pack_paths(paths)
+                if payload:
+                    if self._emit(payload) is False:
+                        ok = False
+                        self.last_error = "写入剪贴板失败(被别的程序占用)"
+                    else:
+                        self.stats["payloads"] += 1
+            if ok:
                 send_frame(conn, K_ACK, b"\x01" + b"ok")
             else:
                 send_frame(conn, K_ACK, b"\x00" + (self.last_error or "失败")
@@ -1430,6 +1482,12 @@ class ClipInbox(_BoundThread):
                 #   一直躺在 received\ 里直到重启 prune 才清。现在当场删掉。
                 # ★ 0.5.29: 不再限定 saved 非空 —— open() 失败时目录已建但 saved
                 #   为空, 以前会漏删空目录树
+                # ★ 0.5.30: 已 register_* 后失败(emit 失败) → 一并撤掉登记
+                try:
+                    with _PENDING_LOCK:
+                        _PENDING.pop(batch_dir, None)
+                except Exception:  # noqa: BLE001
+                    pass
                 try:
                     shutil.rmtree(batch_dir, ignore_errors=True)
                 except OSError:
@@ -1498,13 +1556,16 @@ class ClipInbox(_BoundThread):
         except OSError as exc:
             print(f"[clip] !! 按需发送中断: {exc}", flush=True)
 
-    def _emit(self, payload: dict) -> None:
+    def _emit(self, payload: dict) -> bool:
+        """调用上层写入剪贴板。返回 False = 明确失败(on_payload 返回 False 或抛
+        异常); 返回非 False(含 None, 测试/无返回值回调) 视为成功。"""
         if self._on_payload is None or not payload:
-            return
+            return True
         try:
-            self._on_payload(payload)
+            r = self._on_payload(payload)
         except Exception:  # noqa: BLE001
-            pass
+            return False
+        return r is not False
 
 
 # --- 发送 -------------------------------------------------------------
@@ -1627,13 +1688,15 @@ class ClipOutbox:
             self._wake.wait(0.5)
             self._wake.clear()
             while not self._stop.is_set():
+                # ★ 0.5.30: 先清上一轮取消位再取任务 —— 以前 pop 之后才 clear,
+                #   这中间 cancel_current() 置的位会被清掉(在途传输停不下来)
+                self._cancel.clear()
                 with self._lock:
                     if not self._q:
                         break
                     blob, entries = self._q.pop(0)
                 if self._stop.is_set():
                     break                     # ★ 0.5.29: stop() 后别清 _cancel 接着发
-                self._cancel.clear()
                 self._busy = True
                 self._t0 = time.monotonic()
                 self._prog_t = 0.0
@@ -1776,9 +1839,15 @@ def push_clipboard(host: str, port: int, blob: bytes,
                 # 发半截: 直接整批失败并说清原因, 对端不会落地半个文件。
                 return False, sent, (
                     f"源文件已不存在(可能被移动或删除): {e.get('name') or src}")
+            try:
+                fh = open_shared_read(src)
+            except OSError as exc:
+                # ★ 0.5.30: 先打开成功再发 FILE_START —— 以前先发头, 打开失败
+                #   (独占锁/权限/变目录)时对端已按头建了空文件, 真实原因也丢了
+                return False, sent, f"无法读取源文件: {exc}"
             send_frame(sock, K_FILE_START, struct.pack("<HQ", idx, size))
             # ★ 全共享打开: 传输期间用户仍可剪切/移动/删除这个文件
-            with open_shared_read(src) as fh:
+            with fh:
                 left = size
                 while left > 0:
                     if _tick():

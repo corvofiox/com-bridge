@@ -397,6 +397,8 @@ class AudioReceiver(_BoundThread):
         self.frames_received = 0
 
     def run(self) -> None:
+        if self._stop_ev.is_set():
+            return                      # ★ 0.5.30: 绑定后立刻 stop → 别再私自重绑
         s = self._sock
         if s is None:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -721,6 +723,8 @@ class InputReceiver(_BoundThread):
         self.last_heartbeat_mono: float | None = None
 
     def run(self) -> None:
+        if self._stop_ev.is_set():
+            return                      # ★ 0.5.30: 绑定后立刻 stop → 别再私自重绑
         s = self._sock
         if s is None:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -740,7 +744,9 @@ class InputReceiver(_BoundThread):
                 # ★ 0.5.29: Windows UDP 的 WSAECONNRESET 等瞬时错误不能打死线程;
                 #   退出前把攒着的批交付掉(可能含 KEY_UP)
                 if self._stop_ev.is_set():
-                    self._flush()
+                    # ★ 0.5.30: 停止退出时**丢弃**攒着的批而不是交付 —— 退出前调用方
+                    #   已先释放残留键, 再注入这里的 KEY_DOWN 就没人释放了(卡键)
+                    self._pending.clear()
                     break
                 self.rx_errors = getattr(self, "rx_errors", 0) + 1
                 if self.rx_errors <= 3:
@@ -1036,6 +1042,10 @@ class ControlClient:
         while b"\n" not in self._rxbuf:
             chunk = self._sock.recv(4096)
             if not chunk:
+                # ★ 0.5.30: EOF 不能当空行 —— 以前 sync_clock 拿到空行静默返回旧
+                #   offset(上层以为通道还健康), recv_shape 被误判成旧版无几何
+                if b"\n" not in self._rxbuf:
+                    raise ConnectionError("control channel closed (EOF)")
                 break
             self._rxbuf += chunk
         line, _, self._rxbuf = self._rxbuf.partition(b"\n")
@@ -1174,6 +1184,8 @@ class ControlServer(_BoundThread):
         # 绑定已在 bind_now() 里完成(基类存 self._sock)。若这里再 bind 一次,
         # 独占绑定下必然 EADDRINUSE 并让本线程静默死亡 —— 控制通道看起来
         # "启动成功"却永远连不上。
+        if self._stop_ev.is_set():
+            return                      # ★ 0.5.30: 绑定后立刻 stop → 别再私自重绑
         s = self._sock
         if s is None:
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1349,7 +1361,9 @@ class ControlServer(_BoundThread):
                             pass
                 elif cmd == "CAPS" and len(parts) > 1:
                     try:
-                        self.client_caps = json.loads(parts[1])
+                        _caps = json.loads(parts[1])
+                        # ★ 0.5.30: 必须是 dict —— list/str 会让上层 (.get) 抛错
+                        self.client_caps = _caps if isinstance(_caps, dict) else {}
                     except ValueError:
                         self.client_caps = {}
                     # ★ 收到 CAPS 后**再次**通知上层: 客户端会在 CAPS 里

@@ -441,6 +441,7 @@ class CursorHider:
             if self._steal_disabled(hwnd):
                 # ★ 0.5.29: 隐藏态踩刹车(全屏窗口抢走/连续抢失败) → 立刻退出隐藏:
                 #   释放捕获 + 收起透明全屏窗 + 恢复光标, 别跟全屏程序抢
+                self._stolen_foreground = None   # ★ 0.5.30: 刹车不该还前台
                 self._do_show()
                 return 0
             if user32.GetForegroundWindow() != hwnd:
@@ -511,6 +512,7 @@ class CursorHider:
         if msg == WM_CAPTURECHANGED and self._shown:
             # ★ 0.5.29: 刹车状态下不再重夺捕获(否则跟全屏程序互抢)
             if self._steal_disabled(hwnd):
+                self._stolen_foreground = None   # ★ 0.5.30: 刹车不该还前台
                 self._do_show()
                 return 0
             # 捕获被抢走(用户点击拖拽了别的应用): 不重新捕获的话,
@@ -877,7 +879,9 @@ class CursorHider:
         if prev:
             try:
                 fg = user32.GetForegroundWindow()
-                if fg != prev:
+                # ★ 0.5.30: 只有前台还是我们的 hider 时才把焦点还给 prev —— 刹车
+                #   路径时前台是全屏程序, 以前仍硬抢回 prev → 把全屏顶出黑屏
+                if fg == self._hwnd and fg != prev:
                     fg_tid = user32.GetWindowThreadProcessId(fg, None) \
                         if fg else 0
                     my_tid = kernel32.GetCurrentThreadId()

@@ -90,8 +90,12 @@ def task_exists(force: bool = False) -> bool:
     if cached is not None and not force:
         return bool(cached)
     result = _query_task_real(0.35)
-    _TASK_EXISTS_CACHE["value"] = result
-    return result
+    # ★ 0.5.30: 查询失败/超时(None)不再缓存成 False —— 以前一次偶发超时就永久
+    #   认为"管理员任务不存在"(不重提权/界面错/又写 HKCU 导致登录双启动)
+    if result is not None:
+        _TASK_EXISTS_CACHE["value"] = result
+        return bool(result)
+    return bool(cached)
 
 
 _TASK_EXISTS_CACHE: dict[str, bool] = {}
@@ -102,7 +106,7 @@ def invalidate_task_cache() -> None:
     _TASK_EXISTS_CACHE.pop("value", None)
 
 
-def _query_task_real(timeout: float = 0.35) -> bool:
+def _query_task_real(timeout: float = 0.35) -> bool | None:
     """真正查询(可能起子进程)。**只应由后台线程调用**。
 
     ★ timeout 给得很小: schtasks 正常情况下 15~30ms 就返回; 若它卡住,
@@ -117,10 +121,7 @@ def _query_task_real(timeout: float = 0.35) -> bool:
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         return r.returncode == 0
     except Exception:  # noqa: BLE001
-        return False
-
-
-# ---------------------------------------------------------------- 子进程侧
+        return None                     # 未知(超时/启动失败) — 调用方不得缓存
 
 def _run_elevated_child(mode: str, tag: str = "") -> int:
     """在(已被 runas 提权的)子进程里执行注册/卸载, 返回退出码。
@@ -229,8 +230,15 @@ def _exe_path() -> tuple[str, str]:
     dist = os.path.join(os.path.dirname(here), "dist", "com-bridge-gui.exe")
     if os.path.exists(dist):
         return dist, "gui " + SILENT_ARG
-    # 源码兜底: 用当前解释器跑模块(任务只在本机有效, 开发场景够用)
-    return sys.executable, "-m com_bridge.gui " + SILENT_ARG
+    # 源码兜底: 用同目录 pythonw.exe(无黑框)跑模块(任务只在本机有效)
+    _py = sys.executable
+    try:
+        _pw = os.path.join(os.path.dirname(_py), "pythonw.exe")
+        if os.path.exists(_pw):
+            _py = _pw
+    except OSError:
+        pass
+    return _py, "-m com_bridge.gui " + SILENT_ARG
 
 
 def task_action_args() -> str | None:
@@ -479,6 +487,11 @@ def relaunch_elevated() -> bool:
     else:
         exe = sys.executable
         params = "-m com_bridge.gui"
+        # ★ 0.5.30: 源码分支要显式 lpDirectory(包父目录) —— 与 request_elevated 一致,
+        #   否则从别的 cwd 启动时提权子进程 ModuleNotFoundError
+        cwd = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        ok, _err = _shell_runas(exe, params, nshow=1, directory=cwd)
+        return bool(ok)
     ok, _err = _shell_runas(exe, params, nshow=1)
     return bool(ok)
 
@@ -493,6 +506,8 @@ def request_elevated(mode: str) -> tuple[bool, str]:
         # 已提权(比如本就由最高权限任务拉起): 直接执行, 不再弹 UAC
         rc = (_do_install_admin() if mode == "install"
               else _do_uninstall_admin())
+        if rc == 0:
+            invalidate_task_cache()     # ★ 0.5.30: 状态变了要作废缓存
         if rc == 0:
             return True, ("已开启管理员权限(本次进程已是管理员, 未弹窗)"
                           if mode == "install" else "已关闭管理员权限")
@@ -537,7 +552,13 @@ def request_elevated(mode: str) -> tuple[bool, str]:
                 with open(path, encoding="utf-8") as f:
                     content = f.read().strip()
             except OSError:
-                content = ""
+                # ★ 0.5.30: 瞬时占用/半截 → 继续轮询, 别当成最终失败
+                time.sleep(0.1)
+                continue
+            if not content:
+                # 子进程刚 open("w") 还没写完 → 等它写完
+                time.sleep(0.1)
+                continue
             try:
                 os.unlink(path)
             except OSError:
@@ -545,7 +566,7 @@ def request_elevated(mode: str) -> tuple[bool, str]:
             if content.startswith("ok"):
                 # 格式: "ok rc=N" 或 "ok rc=N detail=<PowerShell 错误>"
                 rc_part = content[len("ok"):].strip()
-                rc_val = 0
+                rc_val = -1
                 detail = ""
                 if rc_part.startswith("rc="):
                     rest = rc_part[3:].strip()
@@ -557,6 +578,9 @@ def request_elevated(mode: str) -> tuple[bool, str]:
                         rc_val = -1
                     if len(head) > 1:
                         detail = head[1].strip()
+                else:
+                    # ★ 0.5.30: 没有 rc= 不再是"默认成功"(解析 truncated 结果会误报 ok)
+                    rc_val, detail = -1, rc_part
                 if rc_val != 0:
                     # ★ 把真实原因告诉用户, 并给出可操作的建议。
                     #   只报"退出码 1"等于没说 —— 拒绝访问和参数不合法

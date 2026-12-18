@@ -82,6 +82,8 @@ def data_dir() -> str:
         if hit and os.path.isdir(hit):
             return hit
     if env:
+        # ★ 0.5.30: 相对路径按各进程 cwd 解析会分叉 → 规范化为绝对路径
+        env = os.path.abspath(env)
         os.makedirs(env, exist_ok=True)
         res = env
     elif frozen:
@@ -125,7 +127,9 @@ def migrate_from_legacy() -> None:
                                        dir=os.path.dirname(dst) or ".")
             os.close(fd)
             try:
-                shutil.copy2(src, tmp)
+                # ★ 0.5.30: copyfile 不复制只读属性(旧 config 只读时 copy2 后新
+                #   配置也只读 → 之后 config.save 的 replace 永远失败)
+                shutil.copyfile(src, tmp)
                 os.replace(tmp, dst)
             except OSError:
                 try:

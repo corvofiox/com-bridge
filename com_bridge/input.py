@@ -955,10 +955,37 @@ class RawInputListener(threading.Thread):
         self.size_errors = 0      # GetRawInputData 取数失败次数
 
     def _wnd_proc(self, hwnd, msg, wparam, lparam):
-        if msg == WM_INPUT:
-            self._handle_raw(wparam, lparam)
+        # ★ 0.5.30: 回调整体兜异常 —— 异常穿出 ctypes 回调会打印后返回 0(吞消息),
+        #   WM_INPUT 也拿不到 DefWindowProc
+        try:
+            if msg == WM_INPUT:
+                self._handle_raw(wparam, lparam)
+                return 0
+        except Exception as exc:  # noqa: BLE001
+            self.size_errors += 1
+            if self.size_errors <= 3:
+                try:
+                    print(f"[input] !! WM_INPUT 处理异常: {exc}", flush=True)
+                except Exception:  # noqa: BLE001
+                    pass
+        try:
+            return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+        except Exception:  # noqa: BLE001
             return 0
-        return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def _safe_emit(self, ev) -> None:
+        """★ 0.5.30: 一包里多个事件逐个隔离 —— 回调抛异常不能拖累后面的
+        button-up 等事件(会丢松开 → 卡键)。"""
+        try:
+            self._on_event(ev)
+        except Exception as exc:  # noqa: BLE001
+            self.emit_errors = getattr(self, "emit_errors", 0) + 1
+            if self.emit_errors <= 3:
+                try:
+                    print(f"[input] !! 事件回调异常#{self.emit_errors}: {exc}",
+                          flush=True)
+                except Exception:  # noqa: BLE001
+                    pass
 
     def _handle_raw(self, wparam, lparam) -> None:
         size = c_uint(0)
@@ -1033,40 +1060,60 @@ class RawInputListener(threading.Thread):
         #   的实测说明), 拿它算"事件从捕获到注入花了多久"会被量化误差淹没。
         from .clock import now_us
         ts = now_us()
-        if not (rm.usFlags & 0x01) and (rm.lLastX or rm.lLastY):
-            # ★ 0.5.27: MOUSE_MOVE_ABSOLUTE(远程桌面/数位板/绝对定位设备)只是
-            #   没有相对位移可报 —— 之前直接 return 把同包里的按键/滚轮也丢了
+        if rm.usFlags & 0x01:
+            # ★ 0.5.30: 绝对坐标设备(RDP/数位板/触摸绝对指针) → 与上次绝对位置
+            #   做差并折算成像素相对位移(以前条件写反, 永远不报 → 副机光标不动)
+            try:
+                sw = int(user32.GetSystemMetrics(0)) or 1
+                sh = int(user32.GetSystemMetrics(1)) or 1
+                ax, ay = int(rm.lLastX), int(rm.lLastY)
+                if rm.usFlags & 0x02:            # MOUSE_VIRTUAL_DESKTOP
+                    ax &= 0xFFFF
+                    ay &= 0xFFFF
+                prev = getattr(self, "_abs_prev", None)
+                self._abs_prev = (ax, ay)
+                if prev is not None:
+                    dx = int(round((ax - prev[0]) * sw / 65535.0))
+                    dy = int(round((ay - prev[1]) * sh / 65535.0))
+                    if dx or dy:
+                        from .protocol import InputEvent
+                        self._safe_emit(InputEvent(EV_MOUSE_MOVE_REL, 0, 0,
+                                                   dx, dy, ts))
+            except Exception:  # noqa: BLE001
+                pass
+        elif rm.lLastX or rm.lLastY:
             from .protocol import InputEvent
-            self._on_event(InputEvent(EV_MOUSE_MOVE_REL, 0, 0, rm.lLastX, rm.lLastY, ts))
+            self._safe_emit(InputEvent(EV_MOUSE_MOVE_REL, 0, 0,
+                                       rm.lLastX, rm.lLastY, ts))
         bf = rm.usButtonFlags
         from .protocol import InputEvent
         if bf & RI_MOUSE_LEFT_BUTTON_DOWN:
-            self._on_event(InputEvent(EV_MOUSE_BUTTON, MB_DOWN, 1, 0, 0, ts))
+            self._safe_emit(InputEvent(EV_MOUSE_BUTTON, MB_DOWN, 1, 0, 0, ts))
         if bf & RI_MOUSE_LEFT_BUTTON_UP:
-            self._on_event(InputEvent(EV_MOUSE_BUTTON, MB_UP, 1, 0, 0, ts))
+            self._safe_emit(InputEvent(EV_MOUSE_BUTTON, MB_UP, 1, 0, 0, ts))
         if bf & RI_MOUSE_RIGHT_BUTTON_DOWN:
-            self._on_event(InputEvent(EV_MOUSE_BUTTON, MB_DOWN, 2, 0, 0, ts))
+            self._safe_emit(InputEvent(EV_MOUSE_BUTTON, MB_DOWN, 2, 0, 0, ts))
         if bf & RI_MOUSE_RIGHT_BUTTON_UP:
-            self._on_event(InputEvent(EV_MOUSE_BUTTON, MB_UP, 2, 0, 0, ts))
+            self._safe_emit(InputEvent(EV_MOUSE_BUTTON, MB_UP, 2, 0, 0, ts))
         if bf & RI_MOUSE_MIDDLE_BUTTON_DOWN:
-            self._on_event(InputEvent(EV_MOUSE_BUTTON, MB_DOWN, 3, 0, 0, ts))
+            self._safe_emit(InputEvent(EV_MOUSE_BUTTON, MB_DOWN, 3, 0, 0, ts))
         if bf & RI_MOUSE_MIDDLE_BUTTON_UP:
-            self._on_event(InputEvent(EV_MOUSE_BUTTON, MB_UP, 3, 0, 0, ts))
+            self._safe_emit(InputEvent(EV_MOUSE_BUTTON, MB_UP, 3, 0, 0, ts))
         if bf & RI_MOUSE_BUTTON_4_DOWN:
-            self._on_event(InputEvent(EV_MOUSE_BUTTON, MB_DOWN, 4, 0, 0, ts))
+            self._safe_emit(InputEvent(EV_MOUSE_BUTTON, MB_DOWN, 4, 0, 0, ts))
         if bf & RI_MOUSE_BUTTON_4_UP:
-            self._on_event(InputEvent(EV_MOUSE_BUTTON, MB_UP, 4, 0, 0, ts))
+            self._safe_emit(InputEvent(EV_MOUSE_BUTTON, MB_UP, 4, 0, 0, ts))
         if bf & RI_MOUSE_BUTTON_5_DOWN:
-            self._on_event(InputEvent(EV_MOUSE_BUTTON, MB_DOWN, 5, 0, 0, ts))
+            self._safe_emit(InputEvent(EV_MOUSE_BUTTON, MB_DOWN, 5, 0, 0, ts))
         if bf & RI_MOUSE_BUTTON_5_UP:
-            self._on_event(InputEvent(EV_MOUSE_BUTTON, MB_UP, 5, 0, 0, ts))
+            self._safe_emit(InputEvent(EV_MOUSE_BUTTON, MB_UP, 5, 0, 0, ts))
         if bf & RI_MOUSE_WHEEL:
             delta = ctypes.c_short(rm.usButtonData).value
-            self._on_event(InputEvent(EV_MOUSE_WHEEL, 0, 0, 0, delta, ts))
+            self._safe_emit(InputEvent(EV_MOUSE_WHEEL, 0, 0, 0, delta, ts))
         if bf & RI_MOUSE_HORIZONTAL_WHEEL:
             # 倾斜滚轮: delta 语义与垂直相同(正=向右), 由注入侧映射到 HWHEEL
             delta = ctypes.c_short(rm.usButtonData).value
-            self._on_event(InputEvent(EV_MOUSE_HWHEEL, 0, 0, 0, delta, ts))
+            self._safe_emit(InputEvent(EV_MOUSE_HWHEEL, 0, 0, 0, delta, ts))
 
     def _emit_key(self, rk: RAWKEYBOARD) -> None:
         from .protocol import InputEvent
@@ -1082,7 +1129,7 @@ class RawInputListener(threading.Thread):
             flags |= KEY_DOWN
         if rk.Flags & RI_KEY_E0:
             flags |= KEY_EXTENDED
-        self._on_event(InputEvent(EV_KEY, flags, rk.VKey, rk.MakeCode, 0, ts))
+        self._safe_emit(InputEvent(EV_KEY, flags, rk.VKey, rk.MakeCode, 0, ts))
 
     # 进程内窗口类名必须唯一: 单进程同时跑 server 与 agent(自环测试)时,
     # 第二个 RegisterClassW 会返回 ERROR_CLASS_ALREADY_EXISTS(1410)。
@@ -1147,6 +1194,18 @@ class RawInputListener(threading.Thread):
                 self._rid.usUsage = 0x06       # keyboard
                 if not user32.RegisterRawInputDevices(byref(self._rid), 1,
                                                       ctypes.sizeof(RAWINPUTDEVICE)):
+                    # ★ 0.5.30: 鼠标已注册成功会**替换**同进程别的监听器的目标 ——
+                    #   键盘失败必须回滚注销鼠标(否则那个监听器再也收不到 WM_INPUT)
+                    try:
+                        _u = RAWINPUTDEVICE()
+                        _u.usUsagePage = 0x01
+                        _u.usUsage = 0x02
+                        _u.dwFlags = RIDEV_REMOVE
+                        _u.hwndTarget = None
+                        user32.RegisterRawInputDevices(
+                            byref(_u), 1, ctypes.sizeof(RAWINPUTDEVICE))
+                    except Exception:  # noqa: BLE001
+                        pass
                     raise OSError("RegisterRawInputDevices(keyboard) 失败")
             elif _RAW_LIVE == 0:
                 # ★ 显式**注销**键盘 RawInput(不只是"不注册")。

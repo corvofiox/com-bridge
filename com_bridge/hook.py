@@ -267,6 +267,10 @@ class LowLevelHook:
         #   精度更高, 且实测被吞后照常送达。
         self._on_key_event = on_key_event
         self._relay = False
+        # ★ 0.5.30: 切换 relay 与回调里"记录按下 + 入队"必须互斥 —— 否则赛跑时
+        #   set_relay(False) 已补发完 KEY_UP 后, 回调又把该键写成按下并追加 KEY_DOWN
+        #   → 副机卡键。只在极短临界区取锁(不是重活), 不违反"回调不能做重活"
+        self._relay_lock = threading.Lock()
         self._ready = threading.Event()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -391,6 +395,20 @@ class LowLevelHook:
                     except Exception:  # noqa: BLE001
                         pass
         finally:
+            # ★ 0.5.30: 退出前排空剩余事件 —— stop() 里 set_relay(False) 刚补发的
+            #   KEY_UP 不能因为 _stop 置位就被丢(否则副机按键卡住直到重连)
+            try:
+                while True:
+                    try:
+                        item = self._key_queue.popleft()
+                    except IndexError:
+                        break
+                    try:
+                        self._on_key_event(*item)
+                    except Exception:  # noqa: BLE001
+                        pass
+            except Exception:  # noqa: BLE001
+                pass
             self.worker_alive = False
 
     def _drain_key_queue(self) -> None:
@@ -481,34 +499,40 @@ class LowLevelHook:
         ★ 与 Deskflow 的 setMode(kHOOK_RELAY_EVENTS) 同型: 纯布尔开关,
           **不**在切换时重装钩子。
         """
-        on = bool(on)
-        was = self._relay
-        self._relay = on
-        if on and not was:
-            # ★ 0.5.28: 新一轮 relay 开始 → 清掉上一轮可能残留的记录(回调与
-            #   本函数并发时的极小竞态会把一条 down 记在 clear 之后)
-            try:
+        with self._relay_lock:
+            on = bool(on)
+            was = self._relay
+            self._relay = on
+            if on and not was:
+                # ★ 0.5.28: 新一轮 relay 开始 → 清掉上一轮可能残留的记录(回调与
+                #   本函数并发时的极小竞态会把一条 down 记在 clear 之后)
+                try:
+                    self._relayed_down.clear()
+                except Exception:  # noqa: BLE001
+                    pass
+            if was and not on:
+                # ★ 0.5.27: 放开 relay 时, 把仍处于"已转发按下"的键补发 KEY_UP ——
+                #   否则用户按住键时切回主机, key-up 只落到本机, 副机那个键卡住
+                pending = list(self._relayed_down.items())
                 self._relayed_down.clear()
-            except Exception:  # noqa: BLE001
-                pass
-        if was and not on:
-            # ★ 0.5.27: 放开 relay 时, 把仍处于"已转发按下"的键补发 KEY_UP ——
-            #   否则用户按住键时切回主机, key-up 只落到本机, 副机那个键卡住
-            pending = list(self._relayed_down.items())
-            self._relayed_down.clear()
-            if self._on_key_event is not None:
-                for vk, val in pending:
-                    try:
-                        # ★ 0.5.29: 记录里还要带 KEY_EXTENDED(扩展键的 up 不带 E0
-                        #   会释放成另一个键); 兼容老的 int 形式
-                        if isinstance(val, tuple):
-                            scan, ext = val
-                        else:
-                            scan, ext = val, False
-                        fl = KEY_UP | (KEY_EXTENDED if ext else 0)
-                        self._enqueue_key(EV_KEY, fl, vk, scan, 0, now_us())
-                    except Exception:  # noqa: BLE001
-                        break
+                if self._on_key_event is not None:
+                    for key, val in pending:
+                        try:
+                            # ★ 0.5.29: 记录里还要带 KEY_EXTENDED(扩展键的 up 不带 E0
+                            #   会释放成另一个键); 兼容老的 int 形式
+                            # ★ 0.5.30: 键可能是 (vk, ext) 元组
+                            if isinstance(key, tuple):
+                                vk, key_ext = key
+                            else:
+                                vk, key_ext = key, False
+                            if isinstance(val, tuple):
+                                scan, ext = val
+                            else:
+                                scan, ext = val, False
+                            fl = KEY_UP | (KEY_EXTENDED if (ext or key_ext) else 0)
+                            self._enqueue_key(EV_KEY, fl, vk, scan, 0, now_us())
+                        except Exception:  # noqa: BLE001
+                            break
 
     def start(self) -> bool:
         # ★ 先起**独立转发线程**, 再起钩子线程: 保证第一个键盘事件入队时
@@ -668,7 +692,9 @@ class LowLevelHook:
                 self.stats["kbd_injected_passed"] = \
                     self.stats.get("kbd_injected_passed", 0) + 1
                 return user32.CallNextHookEx(None, code, wparam, lparam)
-            if self._relay and info.vkCode not in PASSTHROUGH_VKS:
+            with self._relay_lock:
+                _relaying = bool(self._relay)
+            if _relaying and info.vkCode not in PASSTHROUGH_VKS:
                 self.stats["kbd_eaten"] += 1
                 # ★ 关键: 吞掉之前**自产**键盘事件(被吞的键不会走 RawInput,
                 #   见 __init__ 注释) —— 上层把 InputEvent 转发给副机注入。
@@ -683,28 +709,31 @@ class LowLevelHook:
                 #   用户报的"两个机器同时生效"。Deskflow 用
                 #   PostThreadMessage(DESKFLOW_MSG_KEY) 正是为把工作移出
                 #   回调(见 MSWindowsHook.cpp keyboardHookHandler)。
-                if self._on_key_event is not None:
-                    vk = info.vkCode & 0xFF
-                    if vk != 0xFF:  # 与 RawInputListener._emit_key 同款早退
-                        flags = KEY_UP if wparam in (0x0105, 0x0101) \
-                            else KEY_DOWN
-                        if info.flags & LLKHF_EXTENDED:
-                            flags |= KEY_EXTENDED
-                        try:                       # 记/清"已按下"表(0.5.27)
-                            # ★ 0.5.28: 回调里**绝不能加锁**(LL 钩子 300ms 超时
-                            #   会静默摘钩) —— dict 单次 set/pop 在 CPython 下
-                            #   是原子的, 不需要锁
-                            if flags & KEY_UP:
-                                self._relayed_down.pop(vk, None)
-                            else:
-                                self._relayed_down[vk] = (
-                                    info.scanCode & 0xFFFF,
-                                    bool(info.flags & LLKHF_EXTENDED))
-                        except Exception:  # noqa: BLE001
-                            pass
-                        self._enqueue_key(
-                            EV_KEY, flags, vk, info.scanCode & 0xFFFF, 0,
-                            now_us())
+                # ★ 0.5.30: 记表 + 入队与 set_relay(False) 的快照/清空互斥(短暂持锁,
+                #   不在锁里做任何重活); 表键改 (vk, ext) —— 主回车/小键盘回车共
+                #   用 VK_RETURN, 只按 vk 存会互相覆盖
+                with self._relay_lock:
+                    if self._relay:
+                        if self._on_key_event is not None:
+                            vk = info.vkCode & 0xFF
+                            if vk != 0xFF:  # 与 RawInputListener._emit_key 同款早退
+                                flags = KEY_UP if wparam in (0x0105, 0x0101) \
+                                    else KEY_DOWN
+                                _ext = bool(info.flags & LLKHF_EXTENDED)
+                                if _ext:
+                                    flags |= KEY_EXTENDED
+                                try:
+                                    if flags & KEY_UP:
+                                        self._relayed_down.pop((vk, _ext), None)
+                                    else:
+                                        self._relayed_down[(vk, _ext)] = (
+                                            info.scanCode & 0xFFFF, _ext)
+                                except Exception:  # noqa: BLE001
+                                    pass
+                                self._enqueue_key(
+                                    EV_KEY, flags, vk,
+                                    info.scanCode & 0xFFFF, 0, now_us())
+                        return 1
                 return 1
             self.stats["kbd_passed"] += 1
             return user32.CallNextHookEx(None, code, wparam, lparam)

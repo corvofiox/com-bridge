@@ -183,6 +183,7 @@ class JitterBufferController:
         self.kp = kp
         self.ki = ki
         self.target_ms = init_ms
+        self._base_ms = init_ms      # ★ 0.5.30: 固定基准(不再把 _integral 反复加到自己上)
         self._integral = 0.0
 
     def update(self, actual_level_ms: float, jitter_ms: float) -> float:
@@ -195,6 +196,9 @@ class JitterBufferController:
         self._integral += self.ki * error
         self._integral = max(-50.0, min(50.0, self._integral))
         floor = max(self.min_ms, min(self.max_ms, jitter_ms))
-        new_t = self.target_ms + self.kp * error + self._integral
+        # ★ 0.5.30: 位置式 PI —— 输出 = 基准 + kp·e + 累计积分。以前
+        #   target += kp*e + self._integral 把积分又重复叠加进状态(双重积分),
+        #   一次扰动后即使误差归零, 残留积分仍每轮推动 target 过冲
+        new_t = self._base_ms + self.kp * error + self._integral
         self.target_ms = max(floor, min(self.max_ms, new_t))
         return self.target_ms

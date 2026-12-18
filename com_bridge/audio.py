@@ -501,9 +501,11 @@ class LoopbackRenderer:
         if frames == 0:
             return 0
         pcm = pcm[: frames * self.block_align]   # ★ 0.5.29: 尾部残字节不能进缓冲区
-        def _err_keep(msg: str) -> None:
+        def _err_keep(msg: str, keep: bytes | None = None) -> None:
             """★ 0.5.28: 出错时把已合并的 pcm 存回 _pending(别把上一轮暂存丢了),
-            计数并限频打印(设备失效不该无声无息)。"""
+            计数并限频打印(设备失效不该无声无息)。
+            ★ 0.5.30: keep 可指定要保留的部分 —— 已经 ReleaseBuffer 提交给设备的
+              帧绝不能再塞回 _pending(否则下一轮重复写一遍, 爆音)。"""
             try:
                 self.write_errors = getattr(self, "write_errors", 0) + 1
                 if self.write_errors <= 3 or self.write_errors % 200 == 0:
@@ -513,7 +515,8 @@ class LoopbackRenderer:
                 pass
             cap = max(self.buffer_frames * self.block_align * 4, 1 << 20)
             cap -= cap % self.block_align
-            self._pending = pcm[-cap:] if pcm else b""
+            _p = pcm if keep is None else keep
+            self._pending = _p[-cap:] if _p else b""
 
         try:
             pad = self._ac.GetCurrentPadding()
@@ -544,18 +547,20 @@ class LoopbackRenderer:
                            n * self.block_align)
         except Exception as exc:  # noqa: BLE001
             try:
-                self._rc.ReleaseBuffer(n, 0)
+                # ★ 0.5.30: 没写进数据 → ReleaseBuffer(0) 丢弃该缓冲, 别用 n 帧把未
+                #   初始化内容提交给设备
+                self._rc.ReleaseBuffer(0, 0)
             except Exception:  # noqa: BLE001
                 pass
-            _err_keep(f"memmove: {exc}")
+            _err_keep(f"memmove: {exc}")     # 无一帧被提交 → 整段保留重试
             return 0
         try:
             self._rc.ReleaseBuffer(n, 0)
         except Exception as exc:  # noqa: BLE001
-            # ★ 0.5.29: GetBuffer 成功后一定要 ReleaseBuffer(已在上方成功调用);
-            #   若这里抛异常说明设备已失效
-            _err_keep(f"ReleaseBuffer: {exc}")
-            return 0
+            # ★ 0.5.30: n 帧已交给设备(它可能已播放) → 只保留**未提交的尾部**,
+            #   以前 _err_keep() 把整段含已提交 n 帧塞回 _pending → 下轮重复播放
+            _err_keep(f"ReleaseBuffer: {exc}", keep=pcm[n * self.block_align:])
+            return n
         # ★ 没写完的尾部留到下一轮, 绝不丢弃
         if n < frames:
             tail = pcm[n * self.block_align:]
@@ -734,7 +739,8 @@ class Resampler:
             ratio = float(ratio)
         except (TypeError, ValueError):
             ratio = 1.0
-        if not math.isfinite(ratio) or ratio <= 0:
+        if not math.isfinite(ratio) or not (0.5 <= ratio <= 2.0):
+            # ★ 0.5.30: 极小正数(1e-6)可通过 <=0 检查 → arange 分配 ~1e6 倍数组
             ratio = 1.0
         avail = len(self._buf)
         # 留最后一帧作插值右端点; 另保留 KEEP_FRAMES 帧不过度抽取。

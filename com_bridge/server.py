@@ -226,6 +226,9 @@ class Server:
         #   _clip_tx: 把本机复制的内容发给对端(地址在 peer 确定后才知道)
         #   _clip_sync: 监听本机剪贴板变化
         self._clip_rx = None
+        # ★ 0.5.30: 预建锁 —— 惰性 getattr 创建本身有竞态(两线程同时看到 None
+        #   各建一把), 0.5.29 修的并发建收件箱仍可复现
+        self._clip_ensure_lock = threading.Lock()
         self._clip_tx = None          # ClipOutbox(TCP 串行发送队列)
         self._clip_sync = None
         self._listener: RawInputListener | None = None
@@ -468,6 +471,19 @@ class Server:
                       f"不据此建转发目标, 等待 agent 上报 adv_host",
                       flush=True)
             return
+        # ★ 0.5.30: 用**最新**地址重新跑"直连优先" —— 进函数时读到的 cur 可能是
+        #   None(此刻 ControlServer 线程刚建好直连目标), 否则心跳会把直连又覆盖回
+        #   NAT 地址(0.5.27 修掉的故障复现)
+        cur2 = self._input_tx.addr
+        if self._is_lan_peer(cur2[0], host):
+            if (host, port) != cur2:
+                _now = time.monotonic()
+                if _now - getattr(self, "_nat_hb_log_mono", 0.0) > 60.0:
+                    self._nat_hb_log_mono = _now
+                    print(f"[server] 心跳源 {host}:{port} 是 NAT 映射地址, 而当前"
+                          f"目标是直连 {cur2[0]}:{cur2[1]} —— 保持直连(不切换)",
+                          flush=True)
+            return
         if self._input_tx.addr != (host, port):
             old = self._input_tx.addr
             self._input_tx.set_addr(host, port)
@@ -672,6 +688,8 @@ class Server:
           实测踩到: server 日志显示 `输入转发目标 -> 192.168.10.1`, 而那
           正是它自己的地址, 事件全打到自己身上, 副电脑一个都收不到。
         """
+        if self._stop.is_set():
+            return              # ★ 0.5.30: 停止后 ControlServer 缓冲里的 CAPS 不再建目标
         if peer_host in _local_addresses():
             print(
                 f"[server] !! 警告: 对端地址 {peer_host} 是本机地址。\n"
@@ -723,14 +741,20 @@ class Server:
         # 反向心跳: 让副电脑也能学到本机的可达地址(同样从接收 socket 发)
         if self._input_rx is not None:
             self._start_rx_heartbeat()
-        # ★ 剪贴板跨屏同步: peer 地址确定后立刻启用(参考 Deskflow)。
-        #   双向: 本机复制 -> 发到 peer; peer 复制 -> 本机接收并写入。
-        self._ensure_clipboard(target[0])
         # 看门狗: 副电脑失联时强制交回控制权(穿越态唯一的自动退出路径)
+        # ★ 0.5.30: 先于 _ensure_clipboard —— 后者若导入失败抛异常会被 ControlServer
+        #   的 except 吞掉, 以前 watchdog/session guard 就永远不会启动
+        self._last_peer_heartbeat = time.monotonic()   # ★ 0.5.30: 新连接重置失联计时
         if self._input_rx is not None:
             self._start_peer_watchdog()
         # 会话锁防护: 锁屏/安全桌面切换时强制交回控制权(照搬 checkDesk)
         self._start_session_guard()
+        # ★ 剪贴板跨屏同步: peer 地址确定后立刻启用(参考 Deskflow)。
+        #   双向: 本机复制 -> 发到 peer; peer 复制 -> 本机接收并写入。
+        try:
+            self._ensure_clipboard(target[0])
+        except Exception as exc:  # noqa: BLE001
+            print(f"[server] !! 启动剪贴板同步失败: {exc}", flush=True)
         # ★ 日志必须**如实说明地址来源** —— 曾经无条件写"(心跳学到)",
         #   但当 agent 上报的直连地址优先时, 那个措辞会误导排障
         #   (用户会以为程序又用了 NAT 地址)。
@@ -795,6 +819,8 @@ class Server:
           * **防回环**: 自己写进剪贴板的内容不能再发回去,
             否则两台机器会无限互发同一份内容。
         """
+        if self._stop.is_set():
+            return          # ★ 0.5.30: stop() 后到达的 CAPS/心跳不许再建线程占端口
         from .clipboard_sync import ClipboardSync
         from .clip_transfer import ClipInbox, ClipOutbox, set_peer_host
         set_peer_host(peer_host)     # 粘贴拉取时连对端的 CLIPBOARD_PORT
@@ -858,13 +884,15 @@ class Server:
         from . import clipboard as cb
         if not payload:
             return
-        # 先登记(即使 apply 失败也无害: 只是多跳过一轮)
-        if self._clip_sync is not None:
+        ok = cb.apply(payload)
+        # ★ 0.5.30: 登记必须挪到 apply **之后** —— 以前先读的序列号是写入前的值,
+        #   apply 的 EmptyClipboard/SetClipboardData 会把 seq 推进 → 宽限期兜底里
+        #   seq == _self_write_seq 永不成立(死代码)
+        if ok and self._clip_sync is not None:
             try:
                 self._clip_sync.note_self_write()
             except Exception:  # noqa: BLE001
                 pass
-        ok = cb.apply(payload)
         self.stats["clip_received"] = self.stats.get("clip_received", 0) + 1
         if ok:
             # 这一行是"本机剪贴板真的写进去了"的唯一凭证 —— 用户报
@@ -1604,6 +1632,11 @@ class Server:
                     #   键盘再也无人吞 = BUG1 复现)。真正的"根本装不上"会在
                     #   单轮内就连续触发超限。
                     self._hook_reinstalls = 0
+                    self._hook_reinstall_t = 0.0
+                    self._hook_reinstall_seen = int(
+                        (self._hook.stats or {}).get("reinstalls", 0)) \
+                        if self._hook is not None else 0
+                    self._pin_fallback = False   # ★ 0.5.30: 新穿越重新给钩子机会
                     self._send_place_event(x, y)
                     # 修饰键快照(照搬 Deskflow enter 的 toggleMask):
                     # 用户按住 Shift/Ctrl 时穿越, 副机需要知道
@@ -1645,16 +1678,30 @@ class Server:
                     moved = (abs(cx - px) > self.HOOK_PROBE_TOLERANCE_PX
                              or abs(cy - py) > self.HOOK_PROBE_TOLERANCE_PX)
                     if moved and not self._is_own_injection():
-                        self._hook_reinstalls += 1
-                        print("[server] !! 检测到主机光标在穿越态发生位移 -> "
-                              f"钩子疑似被系统摘除, 请求重装"
-                              f"(第 {self._hook_reinstalls} 次)", flush=True)
-                        self._hook.request_reinstall()
-                        if self._hook_reinstalls > self.HOOK_REINSTALL_LIMIT:
-                            print("[server] !! 重装多次仍失效 -> 退化为注入"
-                                  "钉住模式(键盘将无法被吞, 请退出 Deskflow/"
-                                  "Synergy 等占用低级钩子的程序)", flush=True)
-                            self._pin_fallback = True
+                        # ★ 0.5.30: (1) 每 0.5s 最多算一次 —— 以前**每个**位移事件
+                        #   都 +1, 1000Hz 鼠标几个事件(几毫秒)就超限退化成钉住;
+                        #   (2) 上次请求后 hook.stats["reinstalls"] 增长 = 重装已执行
+                        #   → 计数清零重新开始(不能因偶发一次就永久退化)
+                        _now = time.monotonic()
+                        _nr = 0
+                        if self._hook is not None:
+                            _nr = int((self._hook.stats or {}).get("reinstalls", 0))
+                        if _nr > getattr(self, "_hook_reinstall_seen", 0):
+                            self._hook_reinstall_seen = _nr
+                            self._hook_reinstalls = 0
+                        if _now - getattr(self, "_hook_reinstall_t", 0.0) >= 0.5:
+                            self._hook_reinstall_t = _now
+                            self._hook_reinstalls += 1
+                            print("[server] !! 检测到主机光标在穿越态发生位移 -> "
+                                  f"钩子疑似被系统摘除, 请求重装"
+                                  f"(第 {self._hook_reinstalls} 次)", flush=True)
+                            self._hook.request_reinstall()
+                            if self._hook_reinstalls > self.HOOK_REINSTALL_LIMIT:
+                                print("[server] !! 重装多次仍失效 -> 退化为注入"
+                                      "钉住模式(键盘将无法被吞, 请退出 Deskflow/"
+                                      "Synergy 等占用低级钩子的程序)",
+                                      flush=True)
+                                self._pin_fallback = True
                     self._last_probe = (cx, cy)
 
                 # ★ 穿越态**没有时间兜底**(与 Deskflow 一致): 用户把光标
@@ -1864,6 +1911,14 @@ class Server:
             return
         if self._hider is not None:
             self._hider.hide()
+        # ★ 0.5.30: hide() 是异步消息 —— 这期间 _force_release 可能已把状态复位
+        #   (hide 的 MSG_HIDE 排在 MSG_SHOW 之后 → 光标一直不可见)。复查撤回
+        if not (_edge is not None and _edge.is_outside) or self._entry_blocked():
+            try:
+                self._show_cursor()
+            except Exception:  # noqa: BLE001
+                pass
+            self._release_control()
 
     def _kick_kbd_verify(self) -> None:
         """在后台线程里复核键盘钩子(绝不在输入线程上阻塞)。

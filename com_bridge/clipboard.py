@@ -332,6 +332,10 @@ def normalise_dib(raw: bytes) -> bytes:
     bi_compression = struct.unpack_from("<I", raw, 16)[0]
     if bi_compression == BI_RGB:
         return raw
+    if bi_size >= 52 and bi_compression == BI_BITFIELDS and bi_planes == 1:
+        # ★ 0.5.30: BITMAPV4HEADER(108)/V5HEADER(124) 的 BI_BITFIELDS 掩码在头内,
+        #   是合法位图 —— 以前只认 biSize==40 的 macOS 风格, 这些全被丢
+        return raw
     pixels = abs(int(bi_width)) * abs(int(bi_height)) * 4
     if (bi_size == 40 and bi_planes == 1 and bi_bits == 32
             and bi_compression == BI_BITFIELDS
@@ -418,10 +422,12 @@ def _read_hdrop_locked() -> list[str]:
         return []
 
 
-def sample_files() -> list[str]:
-    """单独取文件列表(供发送方展开目录用)。"""
+def sample_files() -> list[str] | None:
+    """单独取文件列表(供发送方展开目录用)。None = 剪贴板打不开(可重试),
+    [] = 打开了但没有 CF_HDROP(★ 0.5.30: 以前两者都 [] → 忙时把文件复制误当
+    文本/空处理并提交 seq, 文件清单永远丢失)。"""
     if not _open_clipboard():
-        return []
+        return None
     try:
         return _read_hdrop_locked()
     finally:
@@ -507,12 +513,15 @@ def apply(payload: dict[str, bytes], timeout_s: float = 0.0) -> bool:
         txt = payload.get(FMT_TEXT)
         if txt:
             try:
-                s = txt.decode("utf-8", errors="ignore").replace("\n", "\r\n")
+                s = txt.decode("utf-8", errors="ignore")
+                s = s.replace("\r\n", "\n").replace("\r", "\n")
                 # ★ 0.5.27: 口径与 sample() 对齐 —— MAX_TEXT 按 UTF-8 字节算,
-                #   不能拿 UTF-16LE 编码后的长度判(纯 ASCII 会变成 2 倍 → 大文本
-                #   采样端通过、接收端被静默丢掉还把本机剪贴板清空了)
+                #   不能拿 UTF-16LE 编码后的长度判
+                # ★ 0.5.30: 必须按**LF 口径**判上限(与 sample() 一致) —— 以前先转
+                #   CRLF 再判, 换行多的 8-16MB 文本发送端通过、这里超限被跳过: 剪贴板
+                #   已被 EmptyClipboard 清空却什么也没写进去
                 if len(s.encode("utf-8", errors="ignore")) <= MAX_TEXT:
-                    data = (s + "\x00").encode("utf-16-le")
+                    data = (s.replace("\n", "\r\n") + "\x00").encode("utf-16-le")
                     if _set_clip_fmt(CF_UNICODETEXT, _alloc_global(data)):
                         wrote = True
             except Exception:  # noqa: BLE001
@@ -521,9 +530,10 @@ def apply(payload: dict[str, bytes], timeout_s: float = 0.0) -> bool:
         hf = _html_format()
         if html and hf:
             try:
-                s = html.decode("utf-8", errors="ignore").replace("\n", "\r\n")
+                s = html.decode("utf-8", errors="ignore")
+                s = s.replace("\r\n", "\n").replace("\r", "\n")
                 if len(s.encode("utf-8", errors="ignore")) <= MAX_TEXT:
-                    data = (s + "\x00").encode("utf-8")
+                    data = (s.replace("\n", "\r\n") + "\x00").encode("utf-8")
                     if _set_clip_fmt(hf, _alloc_global(data)):
                         wrote = True
             except Exception:  # noqa: BLE001
