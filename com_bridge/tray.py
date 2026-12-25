@@ -122,6 +122,15 @@ user32.TrackPopupMenu.argtypes = [
     wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int,
     ctypes.c_int, wintypes.HWND, ctypes.c_void_p]
 user32.DestroyMenu.restype = wintypes.BOOL
+user32.DestroyMenu.argtypes = [wintypes.HMENU]
+user32.DestroyIcon.argtypes = [wintypes.HICON]
+user32.DestroyIcon.restype = wintypes.BOOL
+user32.DestroyWindow.argtypes = [wintypes.HWND]
+user32.DestroyWindow.restype = wintypes.BOOL
+user32.IsWindow.argtypes = [wintypes.HWND]
+user32.IsWindow.restype = wintypes.BOOL
+user32.UnregisterClassW.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p]
+user32.UnregisterClassW.restype = wintypes.BOOL
 user32.LoadIconW.restype = wintypes.HICON
 user32.LoadImageW.restype = wintypes.HANDLE
 user32.SetForegroundWindow.restype = wintypes.BOOL
@@ -659,6 +668,7 @@ class TrayIcon:
         """启动托盘线程并等待图标真正加进托盘。返回是否成功。"""
         if self._thread is not None:
             return self.running
+        self._ready.clear()
         self._thread = threading.Thread(target=self._run, daemon=True,
                                         name="TrayIcon")
         self._thread.start()
@@ -672,6 +682,7 @@ class TrayIcon:
             self._thread.join(timeout=2.0)
             self._thread = None
         self.running = False
+        self._ready.clear()
 
     def set_status(self, running: bool, text: str | None = None,
                    state: str | None = None) -> None:
@@ -706,9 +717,9 @@ class TrayIcon:
     # -- 内部 ----------------------------------------------------------
 
     def _run(self) -> None:
+        cls_name = f"ComBridgeTray_{id(self)}"
         try:
             hinst = kernel32.GetModuleHandleW(None)
-            cls_name = f"ComBridgeTray_{id(self)}"
             self._wndproc_ref = WNDPROC(self._wnd_proc)
             wc = WNDCLASSW()
             wc.style = 0
@@ -750,6 +761,28 @@ class TrayIcon:
             self._ready.set()
         finally:
             self.running = False
+            try:
+                self._remove_icon()
+            except Exception:  # noqa: BLE001
+                pass
+            if self._hicon:
+                try:
+                    user32.DestroyIcon(self._hicon)
+                except Exception:  # noqa: BLE001
+                    pass
+            # ★ 0.5.33: 在托盘线程上下文里真正销毁窗口并注销窗口类(以前只 Post WM_DESTROY,
+            #   从不 DestroyWindow/UnregisterClassW → 孤儿 HWND 与残留窗口类, 同实例重启必败)
+            try:
+                if self._hwnd and user32.IsWindow(self._hwnd):
+                    user32.DestroyWindow(self._hwnd)
+            except Exception:  # noqa: BLE001
+                pass
+            self._hwnd = 0
+            self._hicon = 0
+            try:
+                user32.UnregisterClassW(cls_name, kernel32.GetModuleHandleW(None))
+            except Exception:  # noqa: BLE001
+                pass
 
     def _icon_handle(self, running: bool) -> int:
         """运行中=绿色圆点, 停止=灰色圆点; 有 .ico 文件则优先用它。

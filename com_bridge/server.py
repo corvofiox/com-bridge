@@ -460,7 +460,8 @@ class Server:
         # ★★ 判据1: 当前目标已是"同网段直连"时, 拒绝被 NAT 地址覆盖。
         #   同网段 = 前 24 位相同且不是网关地址(网关由 _is_gateway_like 判)。
         cur = self._input_tx.addr if self._input_tx is not None else None
-        if cur is not None and self._is_lan_peer(cur[0], host):
+        if cur is not None and self._is_lan_peer(cur[0], host) \
+                and (cur[1] == INPUT_PORT or (host, port) == cur):
             if (host, port) != cur:
                 # ★ 0.5.27: 心跳 1s 一次 —— 以前每次心跳都打一行, 一天 8.6 万行
                 #   把只留两个文件的日志现场冲没了。同状态 60s 打一次就够。
@@ -496,7 +497,7 @@ class Server:
         #   None(此刻 ControlServer 线程刚建好直连目标), 否则心跳会把直连又覆盖回
         #   NAT 地址(0.5.27 修掉的故障复现)
         cur2 = self._input_tx.addr
-        if self._is_lan_peer(cur2[0], host):
+        if self._is_lan_peer(cur2[0], host) and cur2[1] == INPUT_PORT:
             if (host, port) != cur2:
                 _now = time.monotonic()
                 if _now - getattr(self, "_nat_hb_log_mono", 0.0) > 60.0:
@@ -1682,7 +1683,8 @@ class Server:
                     self._hook_reinstall_seen = int(
                         (self._hook.stats or {}).get("reinstalls", 0)) \
                         if self._hook is not None else 0
-                    self._pin_fallback = False   # ★ 0.5.30: 新穿越重新给钩子机会
+                    self._pin_fallback = not (   # ★ 0.5.30: 新穿越给可用钩子机会; 钩子没装上仍保持钉住
+                        self._hook is not None and bool(getattr(self._hook, "installed", False)))
                     self._send_place_event(x, y)
                     # 修饰键快照(照搬 Deskflow enter 的 toggleMask):
                     # 用户按住 Shift/Ctrl 时穿越, 副机需要知道
@@ -1741,7 +1743,8 @@ class Server:
                             print("[server] !! 检测到主机光标在穿越态发生位移 -> "
                                   f"钩子疑似被系统摘除, 请求重装"
                                   f"(第 {self._hook_reinstalls} 次)", flush=True)
-                            self._hook.request_reinstall()
+                            if self._hook is not None:
+                                self._hook.request_reinstall()
                             if self._hook_reinstalls > self.HOOK_REINSTALL_LIMIT:
                                 print("[server] !! 重装多次仍失效 -> 退化为注入"
                                       "钉住模式(键盘将无法被吞, 请退出 Deskflow/"
@@ -1891,6 +1894,16 @@ class Server:
         self._pin_point = None
         self._release_control()
         if was_outside:
+            # ★ 0.5.33: 强制交回时通知副机释放注入按住的鼠标键与普通键(键盘 up 只补 _relayed_down,
+            #   且副机鼠标键/非快照键要靠这个信号一次清干净)
+            _tx = getattr(self, "_input_tx", None)
+            if _tx is not None:
+                try:
+                    from .protocol import EV_INPUT_RELEASE
+                    _tx.send(InputEvent(EV_INPUT_RELEASE, 0, 0, 0, 0, now_us()))
+                except Exception:  # noqa: BLE001
+                    pass
+        if was_outside:
             print(f"[server] {reason} -> 控制权已交回本机 "
                   f"(接下来 {self.ENTRY_LOCKOUT_S:.0f}s 内忽略越界, "
                   f"避免抢控制权抖动)", flush=True)
@@ -1950,9 +1963,12 @@ class Server:
         #   (否则 relay=True + 光标隐藏 + edge=False → 键鼠被永久吞掉)
         _edge = getattr(self, "_edge", None)
         if not (_edge is not None and _edge.is_outside):
+            if _edge is not None:
+                _edge.reset()           # ★ 0.5.33: 回滚必须连 edge.is_outside 一起复位
             self._release_control()
             return
         if self._entry_blocked():
+            _edge.reset()               # ★ 0.5.33
             self._release_control()
             return
         if self._hider is not None:
@@ -1960,6 +1976,8 @@ class Server:
         # ★ 0.5.30: hide() 是异步消息 —— 这期间 _force_release 可能已把状态复位
         #   (hide 的 MSG_HIDE 排在 MSG_SHOW 之后 → 光标一直不可见)。复查撤回
         if not (_edge is not None and _edge.is_outside) or self._entry_blocked():
+            if _edge is not None:
+                _edge.reset()           # ★ 0.5.33
             try:
                 self._show_cursor()
             except Exception:  # noqa: BLE001

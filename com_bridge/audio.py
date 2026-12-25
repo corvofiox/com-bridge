@@ -960,7 +960,10 @@ class StreamClockTracker:
         if self._last_ts is not None:
             dt = ts_us - self._last_ts
             if dt > 0:
-                measured = frames * 1_000_000.0 / dt
+                # ★ 0.5.33: ts 差对应的是**上一块**的时长跨度, 分子用 _last_frames
+                #   而不是当前块的 frames(包长不齐时后者会污染瞬时速率)
+                _cnt = self._last_frames or frames
+                measured = _cnt * 1_000_000.0 / dt
                 inst = measured / self.nominal_rate
                 # 只接受合理范围内的瞬时值, 防单点毛刺
                 if 0.9 < inst < 1.1:
@@ -1086,6 +1089,10 @@ class AlignedStreamBuffer:
         with self._lock:
             if not self._buf:
                 self.underruns += 1
+                return None
+            if max_frames <= 0:
+                # ★ 0.5.33: 渲染缓冲已满(预算 0) → 摘 0 帧并计 starved_budget, 不摘 1 帧硬塞
+                self.starved_budget = getattr(self, "starved_budget", 0) + 1
                 return None
             horizon = now_us_server + lookahead_us - int(self.target_ms * 1000)
             # 取出的帧数受 max_frames **严格**限制, 从队首连续取。

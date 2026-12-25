@@ -101,7 +101,10 @@ def _load_unlocked() -> dict:
                 # ★ 0.5.23: NaN/Infinity 是 json 合法词, 进来会毒化音频数学,
                 #   还会让界面构建 _fmt_num(nan) 抛异常(启动不了)。bool 也不算数。
                 if isinstance(dv, (int, float)) and not isinstance(dv, bool):
-                    fv = float(dv)
+                    try:
+                        fv = float(dv)      # ★ 0.5.33: 超长 int(>308 位) float() 抛 OverflowError
+                    except (OverflowError, ValueError):
+                        continue
                     if math.isfinite(fv):
                         cfg[k] = fv           # int 也接受, 统一成 float
             elif isinstance(dv, type(v)):

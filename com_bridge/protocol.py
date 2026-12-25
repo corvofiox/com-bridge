@@ -188,6 +188,10 @@ EV_MOUSE_MODS = 8
 # 与 EV_MOUSE_PLACE 一样**不**计入 is_mouse, 防止被当成用户输入再转发回环。
 EV_MOUSE_RETURN = 9
 
+# 交还/强制释放输入: 主机强制交回控制权时通知副机立即释放所有注入按住的键/鼠标键/快照修饰键。
+# 不计入 is_mouse / is_key, 避免回环。
+EV_INPUT_RELEASE = 10
+
 # 修饰键位掩码(与 Win32 GetKeyState 语义对应)
 MODFLAG_SHIFT = 0x01
 MODFLAG_CTRL = 0x02

@@ -203,7 +203,21 @@ def activate_window(hwnd: int) -> bool:
         finally:
             if attached:
                 user32.AttachThreadInput(fg_tid.value, this_tid, False)
-        return True
+        # ★ 0.5.33: SetForegroundWindow 在前台锁定时常返回 True 但实际没切前台 —— 以结果核验
+        if user32.GetForegroundWindow() == hwnd:
+            return True
+        try:
+            user32.FlashWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
+            user32.FlashWindow(hwnd, True)
+            user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND,
+                                           ctypes.c_int, ctypes.c_int,
+                                           ctypes.c_int, ctypes.c_int,
+                                           wintypes.UINT]
+            user32.SetWindowPos(hwnd, wintypes.HWND(-1), 0, 0, 0, 0, 0x0043)
+            user32.SetWindowPos(hwnd, wintypes.HWND(-2), 0, 0, 0, 0, 0x0043)
+        except Exception:  # noqa: BLE001
+            pass
+        return bool(user32.GetForegroundWindow() == hwnd)
     except Exception:  # noqa: BLE001
         return False
 

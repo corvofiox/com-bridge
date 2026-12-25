@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import os
 import select
 import socket
 import struct
@@ -342,11 +343,31 @@ def _udp_no_reset(sock: socket.socket) -> None:
     """★ 0.5.29: Windows 下单播 UDP socket 未连接时向其发数据若收到 ICMP 端口不可达,
     下一次 recvfrom 会抛 WSAECONNRESET(10054) —— 默认会把接收线程直接打死。
     关掉 SIO_UDP_CONNRESET(仅 Windows 有此选项)。"""
+    if os.name == "nt":
+        # ★ 0.5.33: CPython socket 不导出 SIO_UDP_CONNRESET(属性为 None, 且 0x9800000C 超出
+        #   sock.ioctl 的有符号 int 范围会抛 ValueError) —— 旧写法实际什么都没关!
+        #   直接用 ctypes 调 WSAIoctl 传 DWORD 0 关闭 WSAECONNRESET。
+        try:
+            import ctypes
+            _val = ctypes.c_ulong(0)
+            _nret = ctypes.c_ulong(0)
+            _ws2 = ctypes.windll.ws2_32
+            _ws2.WSAIoctl.argtypes = [
+                ctypes.c_size_t, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong,
+                ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p]
+            _ws2.WSAIoctl.restype = ctypes.c_int
+            _ws2.WSAIoctl(ctypes.c_size_t(sock.fileno()), 0x9800000C,
+                          ctypes.byref(_val), 4, None, 0,
+                          ctypes.byref(_nret), None, None)
+            return
+        except Exception:  # noqa: BLE001
+            pass
     try:
         opt = getattr(socket, "SIO_UDP_CONNRESET", None)
         if opt is not None:
             sock.ioctl(opt, False)
-    except OSError:
+    except (OSError, ValueError):
         pass
 
 
@@ -603,8 +624,8 @@ class InputSender:
             # ★ 0.5.29: 与 send() 一致 —— 借用了接收 socket 就从它发(打洞要求)
             if self._borrowed_rx is not None:
                 try:
-                    self._borrowed_rx.send_heartbeat_to(self.addr)
-                    return
+                    if self._borrowed_rx.send_heartbeat_to(self.addr):
+                        return
                 except Exception:  # noqa: BLE001
                     pass
             self._sock.sendto(heartbeat_payload(), self.addr)
@@ -1306,10 +1327,12 @@ class ControlServer(_BoundThread):
             return
         hello_parts = line.split()
         # 兼容旧版客户端: HELLO 后没有版本字段(只有名字)时按 minor=0 处理
-        if hello_parts and hello_parts[0].upper() == "HELLO" \
-                and len(hello_parts) >= 3:
+        if hello_parts and hello_parts[0].upper() == "HELLO":
             try:
-                c_major, c_minor = int(hello_parts[-2]), int(hello_parts[-1])
+                # ★ 0.5.33: 两段式旧版 "HELLO <name>" 也进协商(按 minor=0 回 HELLOACK),
+                #   以前漏进 if → 不发 HELLOACK 也不发 EVERSION, 双方死等到超时
+                c_major, c_minor = (int(hello_parts[-2]), int(hello_parts[-1])) \
+                    if len(hello_parts) >= 3 else (PROTOCOL_MAJOR, 0)
             except ValueError:
                 c_major, c_minor = PROTOCOL_MAJOR, 0
             if c_major != PROTOCOL_MAJOR:

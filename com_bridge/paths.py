@@ -87,8 +87,15 @@ def data_dir() -> str:
     if env:
         # ★ 0.5.30: 相对路径按各进程 cwd 解析会分叉 → 规范化为绝对路径
         env = os.path.abspath(env)
-        os.makedirs(env, exist_ok=True)
-        res = env
+        try:
+            os.makedirs(env, exist_ok=True)
+            if not _is_writable(env):
+                raise OSError("env data dir not writable")
+            res = env
+        except OSError:
+            # ★ 0.5.33: 环境变量指向文件/不存在盘符/不可写目录时不能抛给调用方, 回退默认目录
+            res = legacy_dir()
+            os.makedirs(res, exist_ok=True)
     elif frozen:
         # 打包 exe: 程序所在目录下开一个 data 目录
         cand = os.path.join(exe_dir, "data")

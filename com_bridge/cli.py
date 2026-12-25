@@ -29,11 +29,11 @@ def _cmd_selfcheck(_args) -> int:
     ok = True
 
     print("== 依赖 ==")
-    for mod in ("comtypes", "pycaw", "numpy"):
+    for mod in ("comtypes", "pycaw", "numpy", "PIL"):
         try:
             __import__(mod)
             print(f"  [ok] {mod}")
-        except ImportError as exc:
+        except Exception as exc:  # noqa: BLE001
             print(f"  [FAIL] {mod}: {exc}")
             ok = False
 
@@ -432,6 +432,11 @@ def main(argv: list[str] | None = None) -> int:
     pl.set_defaults(func=_cmd_loopback)
 
     pg = sub.add_parser("gui", help="图形界面(角色选择/启动停止/实时状态)")
+    # ★ 0.5.33: 补齐 GUI 自启/提权子进程标志, 否则 `com-bridge gui --autostart` 被 argparse 拒掉(exit 2)
+    pg.add_argument("--autostart", action="store_true")
+    pg.add_argument("--silent", action="store_true")
+    pg.add_argument("--elevated-child", default=None)
+    pg.add_argument("--elevated-tag", default="")
     pg.set_defaults(func=_cmd_gui)
 
     pk = sub.add_parser(

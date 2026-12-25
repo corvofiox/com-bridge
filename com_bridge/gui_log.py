@@ -194,12 +194,19 @@ class _TimestampedStream:
     def write(self, s: str) -> int:
         with self._lock:
             self._buf += s
+            if len(self._buf) > 65536:
+                # ★ 0.5.33: 长期无换行的输出限长, 防内存无界增长
+                self._buf = self._buf[-32768:]
             while "\n" in self._buf:
                 line, self._buf = self._buf.split("\n", 1)
                 _t = time.time()
                 ts = (time.strftime("%H:%M:%S", time.localtime(_t))
                       + f".{int(_t * 1000) % 1000:03d}")
-                self._inner.write(f"{ts}  {line}\n")
+                try:
+                    self._inner.write(f"{ts}  {line}\n")
+                except (OSError, ValueError):
+                    # ★ 0.5.33: 磁盘满/句柄失效不能让工作线程 print() 直接崩掉
+                    break
         return len(s)
 
     def flush(self) -> None:
@@ -208,7 +215,10 @@ class _TimestampedStream:
                 _t = time.time()
                 ts = (time.strftime("%H:%M:%S", time.localtime(_t))
                       + f".{int(_t * 1000) % 1000:03d}")
-                self._inner.write(f"{ts}  {self._buf}\n")
+                try:
+                    self._inner.write(f"{ts}  {self._buf}\n")
+                except (OSError, ValueError):
+                    pass
                 self._buf = ""
             try:
                 self._inner.flush()

@@ -48,7 +48,11 @@ def parse_version(text: str) -> tuple[int, ...]:
     m = re.match(r"[vV]?\s*(\d+(?:\.\d+)+)", str(text).strip())
     if not m:
         return ()
-    return tuple(int(x) for x in m.group(1).split(".")[:4])
+    try:
+        return tuple(int(x) if len(x) <= 18 else 0
+                     for x in m.group(1).split(".")[:4])
+    except (ValueError, OverflowError):
+        return ()
 
 
 def is_newer(candidate: str, current: str = __version__) -> bool:

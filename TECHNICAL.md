@@ -1043,3 +1043,40 @@ python -m com_bridge.cli selfcheck
     * 回归锁: tests/test_review_fixes_0_5_32.py(7 项); 另微调 test_hook_control(Server.stop
       委托 _stop_teardown)/test_review_fixes_0_5_29(last_apply_seq 回退);
       全量 1088 passed/1 skipped/1 env tray。
+
+75. **0.5.33: 第七轮全量审查(从零重读, 2026-12-25)**。
+    * hook: `_mouse_proc` 增加 `_local_buttons` 本机按下/松开配对(按住鼠标键穿越后在本机松开,
+      其 UP 放行给本机解除拖拽粘住); `_kbd_proc` 的 `return 1` 收进 `on_key_event is not None`
+      分支(无回调时不纯吞键); panic 清队列只丢 KEY_DOWN 保留 KEY_UP(它们已从 `_relayed_down`
+      出账, 丢掉后两边都不补 → 副机卡键); `_unhook` 走 `set_relay(False)`(带锁与补发);
+      装钩失败时置 `_stop`/`_key_wake` 停掉转发 worker; `_MOUSE_BTN_MSG` 提为模块常量。
+    * clip_transfer: 接收 `_handle` 的 makedirs/open/write/close 补 OSError 捕获(统一发 NACK +
+      `_drain` + 失败日志, 不再静默断连)与 `seen_dest` 去重; 重名后缀压缩主体长度保证是接收端
+      `sanitize_name` 不动点(200 字符文件名加 " (2)" 不再被截回原名互相覆盖); 重复粘贴竞态:
+      `_on_files_prepare` 进入同步等待即 `_disarm_autopaste` 并标记 `in_prepare`(拉取恰在等待
+      中完成时 worker 不再补发 Ctrl+V 造成贴两份), 已 fetched 直接交付时也 disarm; `ClipInbox`
+      `accept()` 瞬时 OSError 不再 break 杀死监听线程; `pull_files` 写盘 OSError 兜底;
+      `open_shared_read` 的 CloseHandle 补 argtypes。
+    * transport: `_udp_no_reset` 改 ctypes `WSAIoctl(0x9800000C)`(CPython 无 SIO_UDP_CONNRESET
+      属性, 且 0x9800000C 超出 sock.ioctl 有符号 int 范围); `InputSender.send_heartbeat` 检查
+      `send_heartbeat_to` 布尔返回; 两段式旧版 `HELLO <name>` 也进协商(按 minor=0 回 HELLOACK)。
+    * audio: `StreamClockTracker.update` 分子改用上一块 `_last_frames`(与 ts 差跨度对应);
+      `pop_aligned` 入口先判 `max_frames<=0` 计 `starved_budget` 返回 None(不再硬塞 1 帧)。
+    * server/agent: 心跳同 IP 但端口变化跟随(仅当前端口为默认直连 INPUT_PORT 时保持直连);
+      新增 `EV_INPUT_RELEASE(10)`, `_force_release` 通知副机释放注入按住的鼠标键与普通键;
+      agent 回传去抖 `_returned` 窗口前移到所有业务事件之前(放行 KEY_UP/鼠标键 UP 防卡键),
+      本地拖回也置同一窗口; 首次越界只在钩子已安装时重置 `_pin_fallback=False`; `_acquire_control`
+      回滚分支补 `_edge.reset()`; `_resync_loop` 改 `retry_delay` 固定节拍并在重连换对时纪元后
+      重置 `_last_audio_ts`/`_silence_anchor_qpc`。
+    * gui/tray: 运行中拒绝切角色同时回滚 `_role_seg.set_value` 与 `_role_hint`; 日志首开回放走
+      `_pending` 批量插入; `LogWindow.clear()` 同步清 `_log_backlog`; 自愈升级静默任务保留原
+      `task_enabled()`; `StatusWindow.refresh` 恢复文字颜色; `TrayIcon` 补 DestroyIcon/DestroyMenu/
+      DestroyWindow/UnregisterClassW 原型并在 `_run` finally 里在托盘线程上下文 DestroyWindow +
+      UnregisterClassW(同实例 stop→start 不再失败/残留孤儿窗口), `stop`/`start` 清 `_ready`。
+    * misc: `task_action_args` 兼容 UTF-16LE/BE 输出; `_do_unregister` 任务不存在返回 0;
+      `_do_uninstall_admin` 检查 `autostart.enable()` 返回值(失败报 -4 与 LAST_ERROR); `config.load`
+      捕 OverflowError; `gui_log._TimestampedStream` write/flush 捕 (OSError, ValueError) 并限长
+      `_buf`; `paths.data_dir()` env 目录不可建/不可写回退 legacy; `update_check.parse_version`
+      防超长数字 int() ValueError; `single_instance.activate_window` 前台核验与 TOPMOST 兜底;
+      cli `gui` 补 `--autostart`/`--elevated-child` 等参数, `selfcheck` 依赖补 PIL 并捕 Exception。
+    * 回归锁: tests/test_review_fixes_0_5_33.py。

@@ -79,6 +79,14 @@ VK_NUMLOCK = 0x90
 VK_SCROLL = 0x91
 PASSTHROUGH_VKS = frozenset({VK_CAPITAL, VK_NUMLOCK, VK_SCROLL})
 
+# 鼠标消息 -> (协议按钮号, 是否 UP); 模块常量避免在钩子回调里每次建 dict
+_MOUSE_BTN_MSG = {
+    0x0201: (1, False), 0x0202: (1, True),   # WM_LBUTTONDOWN / UP
+    0x0204: (2, False), 0x0205: (2, True),   # WM_RBUTTONDOWN / UP
+    0x0207: (3, False), 0x0208: (3, True),   # WM_MBUTTONDOWN / UP
+    0x020B: (4, False), 0x020C: (4, True),   # WM_XBUTTONDOWN / UP(再由 mouseData 分 X1/X2)
+}
+
 # KBDLLHOOKSTRUCT.flags 位: 扩展键(右 Ctrl/Alt、方向键、Ins/Del/Home/End、
 # PgUp/PgDn、Numpad Enter/斜杠等)。对应 RawInput 的 RI_KEY_E0。
 LLKHF_EXTENDED = 0x01
@@ -302,6 +310,7 @@ class LowLevelHook:
         # ★ 0.5.32: 已送达本机(未被吞)的键 —— 按住键穿越时本机已收到 down, 其 up
         #   被吞转发给副机时也要放行给本机, 否则主机侧该键永久按下
         self._local_down: set = set()
+        self._local_buttons: set = set()
         # 唤醒转发线程的事件(钩子线程 set, 转发线程 wait)
         self._key_wake = threading.Event()
         self._worker: threading.Thread | None = None
@@ -381,7 +390,13 @@ class LowLevelHook:
                     #   set_relay(False) 会把仍按住的键补发 KEY_UP 入队, 以前紧跟着
                     #   clear() 把这些补齐的松开全清掉 → 副机 Ctrl/Alt 永久卡住
                     try:
-                        self._key_queue.clear()   # 丢弃积压的按键
+                        # ★ 0.5.33: 只丢积压的 KEY_DOWN, 保留已出账但尚未发出的 KEY_UP
+                        #   (它们在 L736 已从 _relayed_down pop 掉, clear() 掉后两边都不再补 → 副机卡键)
+                        _keep_up = [it for it in self._key_queue
+                                    if it[0] == EV_KEY and (it[1] & KEY_UP)]
+                        self._key_queue.clear()
+                        for _it in _keep_up:
+                            self._key_queue.append(_it)
                     except Exception:  # noqa: BLE001
                         pass
                     try:
@@ -653,9 +668,27 @@ class LowLevelHook:
             if extra == InputInjector.TAG:
                 self.stats["injected_passed"] += 1
                 return user32.CallNextHookEx(None, code, wparam, lparam)
+            # ★ 0.5.33: 鼠标键的本机按下/松开配对(与键盘 _local_down 对称)
+            _pair = _MOUSE_BTN_MSG.get(wparam)
+            _mbtn = None
+            _mup = False
+            if _pair is not None:
+                _mup = _pair[1]
+                _mbtn = _pair[0]
+                if _mbtn == 4 and ((int(info.mouseData or 0) >> 16) & 0xFFFF) == 2:
+                    _mbtn = 5
             if self._relay:
+                if _mbtn is not None and _mup and _mbtn in self._local_buttons:
+                    # 按住鼠标键穿越后在本机松开: 本机收到过 down, 必须放行 up 解除拖拽/框选粘住
+                    self._local_buttons.discard(_mbtn)
+                    return user32.CallNextHookEx(None, code, wparam, lparam)
                 self.stats["mouse_eaten"] += 1
                 return 1                    # 吞掉
+            if _mbtn is not None:
+                if _mup:
+                    self._local_buttons.discard(_mbtn)
+                else:
+                    self._local_buttons.add(_mbtn)
             self.stats["mouse_passed"] += 1
             return user32.CallNextHookEx(None, code, wparam, lparam)
         except Exception:  # noqa: BLE001
@@ -748,7 +781,8 @@ class LowLevelHook:
                                 #   该键卡在按下(Shift 点选/Ctrl 拖拽), 直到用户再按一次
                                 self._local_down.discard((vk, _ext))
                                 return user32.CallNextHookEx(None, code, wparam, lparam)
-                    return 1
+                        return 1
+            # ★ 0.5.33: on_key_event 为 None 时不纯吞键(没人转发), 落到下面 CallNextHookEx 放行
             # ★ 0.5.32: 放行给本机的键记进 _local_down(配合上面 up 放行)
             try:
                 _v = info.vkCode & 0xFF
@@ -791,6 +825,8 @@ class LowLevelHook:
             self.last_error = err_m if not self._hook_mouse else err_k
             self.installed = False
             self._ready.set()
+            self._stop.set()           # ★ 0.5.33: 装钩失败时停掉已启动的转发 worker(不再空转泄漏)
+            self._key_wake.set()
             self._unhook()
             return
 
@@ -851,7 +887,7 @@ class LowLevelHook:
             self._hook_kbd = None
 
     def _unhook(self) -> None:
-        self._relay = False
+        self.set_relay(False)      # ★ 0.5.33: 走锁与 KEY_UP 补发, 不再裸写 _relay
         self._unhook_handles()
         self.installed = False
         try:

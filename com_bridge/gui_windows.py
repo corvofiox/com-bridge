@@ -270,7 +270,7 @@ class StatusWindow(_BaseWindow):
                 continue
             text, level = item if isinstance(item, tuple) else (str(item), 0)
             if lbl is not None:
-                lbl.configure(text=text)
+                lbl.configure(text=text, foreground=T.TEXT)
             if dot is not None and hasattr(dot, "set_color"):
                 dot.set_color(self._LEVEL_COLOR.get(level, "#98A2B3"),
                               glow=(level in (1, 2, 3)))
@@ -390,6 +390,12 @@ class LogWindow(_BaseWindow):
 
     def clear(self) -> None:
         self._pending.clear()
+        try:
+            _bl = getattr(self.app, "_log_backlog", None)
+            if _bl is not None:
+                _bl.clear()          # ★ 0.5.33: 连宿主 backlog 一起清, 否则切主题后已清空日志复活
+        except Exception:  # noqa: BLE001
+            pass
         if self._text is not None:
             try:
                 self._text.configure(state="normal")

@@ -568,7 +568,11 @@ class ComBridgeGui:
                         "[gui] 管理员权限任务是旧版登记的(会弹窗口)；"
                         "重新点一次「管理员权限」开关即可升级为静默")
                     return
-                rc = elevated._do_register()
+                # ★ 0.5.33: 升级静默参数时必须保留任务原启用状态(用户关着开机自启不能被重新启用)
+                _en = elevated.task_enabled()
+                if _en is None:
+                    return
+                rc = elevated._do_register(enabled=_en)
                 if rc == 0:
                     self._put_log(
                         "[gui] 管理员自启任务已升级为静默启动(下次开机不再弹窗口)")
@@ -897,7 +901,13 @@ class ComBridgeGui:
             # ★ 0.5.32: 运行/启动/停止中不允许切角色 —— 以前立刻改配置与托盘标签,
             #   下次以错误角色自启(副机被当主电脑), 主电脑还可能去连旧 IP
             try:
-                self._role_var.set(getattr(self, "_role_sel", "server"))
+                prev = getattr(self, "_role_sel", "server")
+                self._role_var.set(prev)
+                seg = getattr(self, "_role_seg", None)
+                if seg is not None:
+                    seg.set_value(prev)
+                if getattr(self, "_role_hint", None) is not None:
+                    self._role_hint.set(self._ROLE_DESC.get(prev, ""))
             except Exception:  # noqa: BLE001
                 pass
             self._put_log("!! 请先停止服务再切换角色")
@@ -2104,8 +2114,8 @@ class ComBridgeGui:
         # ★ 首次打开时把主窗口留存的日志灌进去 ——
         #   这些是窗口未打开期间产生的(含托盘/启动诊断), 不能丢。
         if first_time and self._log_backlog:
-            for line in self._log_backlog:
-                self._log_win.append(line)
+            # ★ 0.5.33: 交给 _pending 由 _tick 统一批量插入, 不在主线程逐行同步 Tcl
+            self._log_win._pending.extend(self._log_backlog)
 
     def _role_connected(self) -> bool:
         """角色是否真的连上了对端。

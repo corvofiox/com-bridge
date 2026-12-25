@@ -195,7 +195,7 @@ def collect_sources(paths: list[str]) -> tuple[list[dict], int, list[str]]:
                  and ln != s_) for s_ in seen)
             if "/" in name and prefix_conflict:
                 head, _, rest = base.partition("/")
-                name = f"{head} ({i})/{rest}"
+                cand = f"{head} ({i})/{rest}"
             else:
                 # ★ 0.5.27: 只对最后一段文件名加 " (i)", 不能把目录里的点当扩展名
                 dp, _, fn = base.rpartition("/")
@@ -206,7 +206,26 @@ def collect_sources(paths: list[str]) -> tuple[list[dict], int, list[str]]:
                     # ★ 0.5.31: 点文件(.gitignore/.env)没有 stem —— 产生 " (2).gitignore"
                     #   (前导空格)接收端 sanitize_name 会把它 strip 成另一个名字撞车
                     newfn = f"{fn} ({i})"
-                name = f"{dp}/{newfn}" if dp else newfn
+                cand = f"{dp}/{newfn}" if dp else newfn
+            if sanitize_relpath(cand) != cand:
+                # ★ 0.5.33: 已达 200 字符上限的名字加 " (i)" 后会被接收端 sanitize_name
+                #   截回原名 → 两个 idx 落同一 dest 互相覆盖。压缩主体长度让后缀是不动点。
+                excess = max(1, len(cand) - MAX_NAME_LEN)
+                if "/" in cand and prefix_conflict:
+                    head, _, rest = base.partition("/")
+                    nh = head[:max(1, len(head) - excess - 4)].rstrip(" .")
+                    cand = f"{nh} ({i})/{rest}" if nh else ""
+                else:
+                    dp, _, fn = base.rpartition("/")
+                    stem, dot, ext = fn.rpartition(".")
+                    src_stem = stem if (dot and stem) else fn
+                    nstem = src_stem[:max(1, len(src_stem) - excess - 4)].rstrip(" .")
+                    if dot and stem:
+                        newfn = f"{nstem} ({i}).{ext}"
+                    else:
+                        newfn = f"{nstem} ({i})"
+                    cand = f"{dp}/{newfn}" if dp else newfn
+            name = cand
             i += 1
             if i > 10000:
                 warnings.append(f"重名过多: {rel!r}")
@@ -743,7 +762,8 @@ def _maybe_auto_paste(batch_dir: str | None = None) -> None:
             # ★ 0.5.30: 已 rendered(数据已交付 Explorer 正在粘贴) 就不能再补发,
             #   否则同一次粘贴被执行两次
             alive = bool(st is not None and st.get("fetched")
-                         and not st.get("cancel") and not st.get("rendered"))
+                         and not st.get("cancel") and not st.get("rendered")
+                         and not st.get("in_prepare"))
             want = {str(x) for x in (st.get("paths") or ())} if st else set()
         cur = cb.pending_paths()
         # ★ 0.5.31: 有渲染窗口却已拿不到挂着的路径 = 剪贴板已被清/换掉(WM_DESTROYCLIPBOARD
@@ -963,6 +983,8 @@ def _on_files_prepare(paths: list) -> bool:
         return True          # 不是我们跟踪的批次(文件早就在磁盘上) → 照常交数据
     if not any(st.get("lazy") and not st.get("fetched")
                for _bd, st in batch):
+        for batch_dir, _st in batch:
+            _disarm_autopaste(batch_dir)   # ★ 0.5.33: 本次已直接交付, 不再补发
         return True          # 已拉好 → 立刻交 HDROP
     if not _is_paste_gesture():
         # ★ 0.5.24: 不是用户粘贴(资源管理器窥屏读 / 右键菜单读) → 不给数据,
@@ -972,9 +994,22 @@ def _on_files_prepare(paths: list) -> bool:
     for batch_dir, st in batch:
         if not st.get("lazy") or st.get("fetched"):
             continue
-        _start_pull_async(batch_dir)
-        # 真粘贴 → 稍等一下(拉完就能立刻交数据; 小文件一次粘贴就落位)
-        ok_wait = _wait_pull(batch_dir, timeout=_RENDER_WAIT_MAX_S)
+        # ★ 0.5.33: 本次粘贴进入同步等待即接管交付 —— 先撤销挂起的补发并标记 in_prepare,
+        #   否则拉取恰在等待中完成时, worker 自动补发 Ctrl+V 与本次 HDROP 各贴一次(贴出两份)
+        with _PENDING_LOCK:
+            _st_cur = _PENDING.get(batch_dir)
+            if _st_cur is not None:
+                _st_cur["in_prepare"] = True
+        _disarm_autopaste(batch_dir)
+        try:
+            _start_pull_async(batch_dir)
+            # 真粘贴 → 稍等一下(拉完就能立刻交数据; 小文件一次粘贴就落位)
+            ok_wait = _wait_pull(batch_dir, timeout=_RENDER_WAIT_MAX_S)
+        finally:
+            with _PENDING_LOCK:
+                _st_cur = _PENDING.get(batch_dir)
+                if _st_cur is not None:
+                    _st_cur["in_prepare"] = False
         if not ok_wait:
             with _PENDING_LOCK:
                 st2 = _PENDING.get(batch_dir) or {}
@@ -1161,7 +1196,11 @@ def pull_files(host: str, port: int, fid: str, manifest: list,
                     break
                 os.makedirs(os.path.dirname(dest) or batch_dir,
                             exist_ok=True)
-                cur_fh = open(dest, "wb")
+                try:
+                    cur_fh = open(dest, "wb")
+                except OSError as exc:
+                    err = f"文件创建失败: {exc}"
+                    break
                 cur_left = int(size)
                 cur_idx = idx
             elif kind == K_FILE_DATA:
@@ -1171,7 +1210,11 @@ def pull_files(host: str, port: int, fid: str, manifest: list,
                 if cur_left <= 0 or len(payload) > cur_left:
                     err = "文件数据超出声明长度"
                     break
-                cur_fh.write(payload)
+                try:
+                    cur_fh.write(payload)
+                except OSError as exc:
+                    err = f"文件写入失败: {exc}"
+                    break
                 cur_left -= len(payload)
                 got += len(payload)
                 if got > MAX_FILE_BYTES:
@@ -1301,8 +1344,20 @@ class ClipInbox(_BoundThread):
                 conn, _addr = s.accept()
             except (socket.timeout, TimeoutError):
                 continue
-            except OSError:
-                break
+            except OSError as exc:
+                # ★ 0.5.33: stop() 之外的瞬时 OSError(如排队连接被对端 RST 报 WSAECONNRESET)
+                #   不能 break 打死监听线程 —— 线程死后 _clip_rx 非 None 永不重建, 剪贴板互传全静默失效
+                if self._stop_ev.is_set():
+                    break
+                self.stats["accept_errors"] = self.stats.get("accept_errors", 0) + 1
+                if self.stats["accept_errors"] <= 5 or self.stats["accept_errors"] % 100 == 0:
+                    try:
+                        print(f"[clip] !! 接收监听 accept 异常"
+                              f"({self.stats['accept_errors']}): {exc}", flush=True)
+                    except Exception:  # noqa: BLE001
+                        pass
+                time.sleep(0.05)
+                continue
             self.stats["links"] += 1
             # ★ 0.5.28: 连接交给独立线程处理 —— K_PULL 的大文件发送可长达数分钟,
             #   以前在 accept 线程里同步跑, 期间别的剪贴板连接全部排队直到发送端
@@ -1350,6 +1405,7 @@ class ClipInbox(_BoundThread):
         cur_left = 0
         cur_idx = -1
         seen_idx: set = set()          # ★ 0.5.29: 收到过 K_FILE_START 的下标
+        seen_dest: set = set()         # ★ 0.5.33: 本批已占用的目标路径(防同路径覆盖)
         done_idx: set = set()          # ★ 0.5.29: 完整收完(K_FILE_END)的下标
         items_pending: dict = {}       # ★ 0.5.30: K_CLIP_END 的文本/图片, 等 K_DONE 一起写
         clip_total: int | None = None  # ★ 0.5.30: K_CLIP_START 声明的字节数
@@ -1460,9 +1516,22 @@ class ClipInbox(_BoundThread):
                         self.stats["rejected"] += 1
                         self.last_error = f"非法路径 {entry.get('name')!r}"
                         break
-                    os.makedirs(os.path.dirname(dest) or batch_dir,
-                                exist_ok=True)
-                    cur_fh = open(dest, "wb")
+                    _dn = os.path.normcase(dest)
+                    if _dn in seen_dest:
+                        self.stats["rejected"] += 1
+                        self.last_error = f"清单目标路径重复: {rel}"
+                        break
+                    try:
+                        os.makedirs(os.path.dirname(dest) or batch_dir,
+                                    exist_ok=True)
+                        if os.path.isdir(dest):
+                            raise IsADirectoryError(dest)
+                        cur_fh = open(dest, "wb")
+                    except OSError as exc:
+                        # ★ 0.5.33: 磁盘满/路径超长/文件与目录冲突 → 走统一 NACK + drain + 日志
+                        self.last_error = f"文件创建失败: {exc}"
+                        break
+                    seen_dest.add(_dn)
                     cur_left = int(size)
                     cur_idx = idx
                     saved.append(dest)
@@ -1474,7 +1543,11 @@ class ClipInbox(_BoundThread):
                     if cur_left <= 0 or len(payload) > cur_left:
                         self.last_error = "文件数据超出声明长度"
                         break
-                    cur_fh.write(payload)
+                    try:
+                        cur_fh.write(payload)
+                    except OSError as exc:
+                        self.last_error = f"文件写入失败: {exc}"
+                        break
                     cur_left -= len(payload)
                     total_written += len(payload)
                     if total_written > self.max_files:
@@ -1485,7 +1558,12 @@ class ClipInbox(_BoundThread):
                         # ★ 0.5.28: 重复/凭空 FILE_END 不能放过(否则协议状态被绕)
                         self.last_error = "意外的 FILE_END"
                         break
-                    cur_fh.close()
+                    try:
+                        cur_fh.close()
+                    except OSError as exc:
+                        cur_fh = None
+                        self.last_error = f"文件落盘/关闭失败: {exc}"
+                        break
                     cur_fh = None
                     if cur_left > 0:
                         self.last_error = f"文件长度不足(差 {cur_left} 字节)"
@@ -1844,6 +1922,8 @@ def open_shared_read(path: str):
 
         k32 = ctypes.windll.kernel32
         k32.CreateFileW.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
         k32.CreateFileW.argtypes = [
             wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
             ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,

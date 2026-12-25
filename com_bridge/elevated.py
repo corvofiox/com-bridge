@@ -261,7 +261,18 @@ def task_action_args() -> str | None:
         )
         if r.returncode != 0:
             return None
-        text = r.stdout.decode("utf-8", "replace")
+        raw = r.stdout
+        if raw.startswith((b"\xff\xfe", b"\xfe\xff")) or b"\x00" in raw[:200]:
+            for _enc in ("utf-16", "utf-16-le", "utf-16-be"):
+                try:
+                    text = raw.decode(_enc)
+                    break
+                except UnicodeDecodeError:
+                    continue
+            else:
+                text = raw.decode("utf-8", "replace")
+        else:
+            text = raw.decode("utf-8-sig", "replace")
         if "<Arguments>" not in text:
             return ""
         return text.split("<Arguments>", 1)[1].split("</Arguments>", 1)[0]
@@ -348,6 +359,8 @@ def _do_register(enabled: bool = True) -> int:
 
 def _do_unregister() -> int:
     script = (
+        f"$t = Get-ScheduledTask -TaskName {_ps_quote(TASK_NAME)} "
+        "-ErrorAction SilentlyContinue; if (-not $t) { exit 0 }; "
         f"try {{ Unregister-ScheduledTask -TaskName {_ps_quote(TASK_NAME)} "
         f"-Confirm:$false -ErrorAction Stop; exit 0 }} "
         f"catch {{ exit 2 }}"
@@ -424,18 +437,24 @@ def _do_uninstall_admin() -> int:
     任务启用着 = 之前「开机自启」是开的 -> 卸载后恢复普通自启(HKCU Run);
     任务禁用着 = 之前没开自启 -> 什么都不用补。
     """
+    global LAST_ERROR
     was_auto = task_enabled()
     if was_auto is None:
         # ★ 0.5.31: 查询失败/超时(None) ≠ 原本没开自启 —— 以前会把用户开着的开机自启
         #   静默丢掉; 无法确认就中止卸载
+        LAST_ERROR = "无法确认原任务启用状态, 已中止卸载"
         return -3
     rc = _do_unregister()
     if rc == 0 and was_auto:
         try:
             from . import autostart
-            autostart.enable()
-        except Exception:  # noqa: BLE001
-            pass
+            ok, msg = autostart.enable()
+            if not ok:
+                LAST_ERROR = f"任务已删除, 但恢复普通开机自启失败: {msg}"
+                return -4
+        except Exception as exc:  # noqa: BLE001
+            LAST_ERROR = f"任务已删除, 但恢复普通开机自启异常: {exc}"
+            return -4
     return rc
 
 

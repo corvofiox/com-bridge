@@ -36,6 +36,7 @@ from .uipi import UipiWatch
 from .protocol import (
     CONTROL_PORT,
     EV_HEARTBEAT,
+    EV_INPUT_RELEASE,
     EV_KEY,
     EV_MOUSE_BUTTON,
     EV_MOUSE_HWHEEL,
@@ -1028,55 +1029,36 @@ class Agent:
     def _resync_loop(self) -> None:
         """周期性对时; 断线时**自动重连**而不是退出线程。
 
-        ★ 为什么必须重连(照搬 Deskflow 的行为):
-          Deskflow 的 ClientListener 常驻, 客户端断线后重连即重新握手 ——
-          主电脑重启/网络闪断后几十秒内自动恢复。
-          此前这里 `except ConnectionError: break`: 主电脑一重启, 本线程
-          退出, 副机变成"看起来在运行但永远不会再同步"的僵尸 —— 时钟漂移
-          无限累积, 音频逐渐错位, 用户只能手动重启两台机器的程序。
-
-        重连内容: 控制通道(TCP)+ 对时 + 桌面几何重交换。
-        打洞心跳与音频 UDP 无需重建(它们各自持续发送, NAT 映射靠心跳维持)。
+        固定 5s 一格(从发起探测时刻算, 用 retry_delay 补满剩余时间);
+        重连成功后重置音频时间戳锚点(新 ClockSync 纪元变化, 旧 _last_audio_ts 会把新时间戳钳死)。
         """
         assert self._control is not None
-        backoff = 2.0
         while not self._stop.is_set():
             ctrl0 = self._control
             alive = (ctrl0 is not None
                      and getattr(ctrl0, "_sock", None) is not None)
             if alive:
-                if self._stop.wait(5.0):
+                if self._stop.wait(self.HOST_RETRY_INTERVAL_S):
                     break
                 try:
                     ctrl0.sync_clock(rounds=4)
-                    backoff = 2.0
                     continue
                 except (ConnectionError, OSError):
-                    # 控制通道断了: 尝试重建
+                    # 控制通道断了: 本轮 5s 已等过, 直接尝试重建
                     pass
             else:
-                # ★ 0.5.27: 已断开(_sock 为 None)时不调 sync_clock(立即抛错刷日志)
-                # ★ 0.5.29: 断开态只在**这里**等 backoff —— 以前先在循环顶部等 5s
-                #   再在这里等 5s, 每轮 10s 才重连一次(与注释"每 5s"不符)
-                if self._stop.wait(max(0.2, backoff)):
+                # ★ 断开态按固定节拍补满 HOST_RETRY_INTERVAL_S
+                if self._stop.wait(self.retry_delay(0.0)):
                     break
             host = self.server_host
-            if not host:
+            if not host or self._stop.is_set():
                 break
             if alive:
-                # ★ 0.5.30: 失败后别在这里再 wait 一次 —— 真正存活时的同步已经等了
-                #   5s, 再叠 backoff(2s) 会让首次重连要 7s(半开连接 12s+), 与"每 5s
-                #   重连一次"不符
                 print(f"[agent] 控制通道断开 -> 每 "
                       f"{self.HOST_RETRY_INTERVAL_S:.0f}s 重连一次 {host}",
                       flush=True)
-            # ★ 2026-10-26 改为**固定** 5s(用户: "我之前定的不是每5秒
-            #   请求一次么")。原来 2->4->5 的退避, 加上 connect 自身还能阻塞
-            #   5s, 实测间隔 6.5~10s。现在恒定 5s 一格, 探测超时压到 1s。
-            backoff = self.HOST_RETRY_INTERVAL_S
-            if self._stop.is_set():
-                break
             ctrl = None
+            t_try = time.monotonic()
             try:
                 self._control.close()
                 ctrl = ControlClient(
@@ -1087,6 +1069,8 @@ class Agent:
                 if not ctrl.connect():
                     print("[agent] 重连失败(主电脑未就绪?), 稍后重试",
                           flush=True)
+                    if self._stop.wait(self.retry_delay(time.monotonic() - t_try)):
+                        break
                     continue
                 ctrl.send_caps({"role": "agent", "name": self.name,
                                 "adv_host": self._adv_host or host})
@@ -1096,30 +1080,28 @@ class Agent:
                 ctrl.send_shape(d.left, d.top, d.width, d.height)
                 self._server_shape = ctrl.recv_shape()
                 if self._stop.is_set():
-                    # ★ 0.5.31: 握手期间已 stop → 别把新连接挂上去(无人再关它)
                     try:
                         ctrl.close()
                     except Exception:  # noqa: BLE001
                         pass
                     break
                 self._control = ctrl
-                # ★ 按键卡死防护: 重连成功即释放残留按键。
-                #   断线期间丢失的 key-up 无法追回, 干净起步(照搬 Deskflow
-                #   的 cleanupComputer -> disable 语义)。
+                # ★ 0.5.33: 新对时纪元 → 清音频时间戳与静音锚点, 避免被旧 _last_audio_ts 钳在 +1
+                self._last_audio_ts = 0
+                self._silence_anchor_qpc = None
+                # 按键卡死防护: 重连成功即释放残留按键
                 self._release_stuck_inputs("控制通道重连")
                 print(f"[agent] 控制通道已重连 {host}, 对时完成", flush=True)
-                backoff = 2.0
-            except Exception as exc:  # noqa: BLE001  ★ 0.5.32: 不能只捕 OSError ——
-                # 其它异常(assert/AttributeError 等)会直接杀掉重连线程(永不重连)
+            except Exception as exc:  # noqa: BLE001
                 print(f"[agent] 重连异常: {type(exc).__name__}: {exc}", flush=True)
-                # ★ 0.5.27: 半握手失败时新建的 ctrl 也要关(以前只关旧的
-                #   self._control —— 新连上的 socket 漏掉)
                 for _c in (ctrl, self._control):
                     if _c is not None:
                         try:
                             _c.close()
                         except Exception:  # noqa: BLE001
                             pass
+                if self._stop.wait(self.retry_delay(time.monotonic() - t_try)):
+                    break
 
     def _note_uipi(self) -> None:
         """节流检测"前台是提权窗口 -> 注入正被 UIPI 拦截"并计数/提示。
@@ -1195,6 +1177,24 @@ class Agent:
                       f"f={f:.3f}]", flush=True)
                 self.stats["events_injected"] += 1
                 return
+            if ev.type == EV_INPUT_RELEASE:
+                self._release_stuck_inputs("主机强制交还控制权")
+                return
+            # ★ 0.5.33: 回传去抖窗口提到所有业务事件之前(以前只包 MOVE_REL → 回程后
+            #   0.35s 内晚到的按键/点击/滚轮/快照照样注入副机); 但放行 KEY_UP/鼠标键 UP 防卡键。
+            if self._returned:
+                if (time.monotonic() - self._returned_mono
+                        < self.RETURN_STALE_DRAIN_S):
+                    _is_release = (
+                        (ev.type == EV_KEY and bool(ev.flags & KEY_UP))
+                        or (ev.type == EV_MOUSE_BUTTON and not (ev.flags & MB_DOWN))
+                    )
+                    if not _is_release:
+                        self.stats["events_dropped_stale"] = \
+                            self.stats.get("events_dropped_stale", 0) + 1
+                        return
+                else:
+                    self._returned = False
             if ev.type == EV_MOUSE_MODS:
                 # 修饰键快照(照搬 Deskflow enter 的 toggleMask): 主电脑
                 # 进入穿越态时告知它当前按着哪些修饰键, 本机补注入,
@@ -1271,15 +1271,6 @@ class Agent:
                 #        指针在回程瞬间猛窜一段。
                 #   所以: 同一轮穿越**只回传一次**, 之后积压的陈旧位移一律
                 #   丢弃(它们比真实时间晚, 重放只会制造错误)。
-                if self._returned:
-                    if (time.monotonic() - self._returned_mono
-                            < self.RETURN_STALE_DRAIN_S):
-                        self.stats["events_dropped_stale"] = \
-                            self.stats.get("events_dropped_stale", 0) + 1
-                        return
-                    # 兜底: 回程包万一丢了(主机没接管), 冷静期一过就恢复
-                    # 正常注入 —— 否则副机会**永久吞掉**输入, 用户彻底失控。
-                    self._returned = False
                 toward_host = self._is_toward_host(ev.a, ev.b)
                 if toward_host:
                     x, y = get_cursor_pos()
@@ -1820,6 +1811,8 @@ class Agent:
             # ★ 0.5.29: 本地返回路径也置位(之前只有 UDP 路径置) —— 否则回程后
             #   本地指针漂移仍会驱动主机光标(正是 1641 行注释描述的"对拉")
             self._host_has_control = True
+            self._returned = True
+            self._returned_mono = time.monotonic()
             self._release_held_mouse_buttons("本地拖回")
             self._release_snapshot_mods("本地拖回")
             print("[agent] 光标拖回主电脑 -> 回传输入", flush=True)
