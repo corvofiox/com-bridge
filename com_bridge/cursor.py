@@ -122,12 +122,19 @@ user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.c_void_p]
 user32.GetWindowRect.restype = wintypes.BOOL
 user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.c_void_p]
 user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.GetWindowLongW.restype = ctypes.c_long
 kernel32.GetCurrentProcessId.restype = wintypes.DWORD
 
 
 class RECT(ctypes.Structure):
     _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
                 ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+
+class _MO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", RECT),
+                ("rcWork", RECT), ("dwFlags", wintypes.DWORD)]
 
 
 # 桌面/外壳窗口类名 —— 它们覆盖全屏但不是"全屏程序", 不能据此放弃抢前台。
@@ -196,6 +203,124 @@ def foreign_fullscreen_foreground() -> bool:
         return is_foreign_fullscreen(user32.GetForegroundWindow())
     except Exception:  # noqa: BLE001
         return False
+
+
+# ★ 0.5.34: 单显示器上的独占全屏游戏(如 StudioNEOV2)窗口矩形只覆盖
+#   那一块显示器, 不满足上面的"覆盖整个虚拟桌面"判据。副机注入需要
+#   识别这种前台: 全屏游戏走 Raw Input, 必须用相对位移注入。
+WS_CAPTION = 0x00C00000
+GWL_STYLE = -16
+MONITOR_DEFAULTTONEAREST = 2
+QUNS_RUNNING_D3D_FULL_SCREEN = 3
+
+
+class MONITORINFO(_MO):
+    pass
+
+
+def _d3d_fullscreen_active() -> bool:
+    """SHQueryUserNotificationState == QUNS_RUNNING_D3D_FULL_SCREEN。"""
+    try:
+        state = ctypes.c_int(0)
+        hr = ctypes.windll.shell32.SHQueryUserNotificationState(
+            ctypes.byref(state))
+        return int(hr) == 0 and state.value == QUNS_RUNNING_D3D_FULL_SCREEN
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def window_covers_monitor(hwnd) -> bool:
+    """窗口矩形是否覆盖它所在显示器的完整矩形(含全屏游戏)。"""
+    try:
+        r = RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(r)):
+            return False
+        user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+        user32.MonitorFromWindow.restype = ctypes.c_void_p
+        mon = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        if not mon:
+            return False
+        mi = MONITORINFO()
+        mi.cbSize = ctypes.sizeof(MONITORINFO)
+        user32.GetMonitorInfoW.argtypes = [ctypes.c_void_p,
+                                           ctypes.POINTER(MONITORINFO)]
+        user32.GetMonitorInfoW.restype = wintypes.BOOL
+        if not user32.GetMonitorInfoW(mon, ctypes.byref(mi)):
+            return False
+        m = mi.rcMonitor
+        return rect_covers((r.left, r.top, r.right, r.bottom),
+                           (m.left, m.top, m.right, m.bottom))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _window_exe_name(pid: int) -> str:
+    try:
+        from .uipi import _pid_name
+        return _pid_name(pid)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def foreground_fullscreen_info() -> tuple[bool, int, str]:
+    """当前前台是否别的进程的全屏程序 -> (是否全屏, pid, 进程名)。
+
+    判据(满足其一):
+      * 窗口覆盖其所在显示器, 且没有标题栏 + WS_POPUP(独占/无边框全屏);
+      * SHQueryUserNotificationState 报 D3D 独占全屏。
+    排除桌面/任务栏等外壳类; 普通最大化窗口有 WS_CAPTION 且只覆盖
+    工作区, 不会被误判。
+    """
+    try:
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return False, 0, ""
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return False, 0, ""
+        if pid.value == kernel32.GetCurrentProcessId():
+            return False, pid.value, ""
+        if _window_class(hwnd) in _SHELL_CLASSES:
+            return False, pid.value, _window_exe_name(pid.value)
+        if not window_covers_monitor(hwnd):
+            return False, pid.value, ""
+        style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+        fullscreen_style = (not (style & WS_CAPTION)) and bool(style & WS_POPUP)
+        if not (fullscreen_style or _d3d_fullscreen_active()):
+            return False, pid.value, _window_exe_name(pid.value)
+        return True, pid.value, _window_exe_name(pid.value)
+    except Exception:  # noqa: BLE001
+        return False, 0, ""
+
+
+class FullscreenWatch:
+    """节流检测前台全屏程序(给 agent 选择相对/绝对注入用)。"""
+
+    INTERVAL_S = 0.25
+
+    def __init__(self, interval_s: float = INTERVAL_S, probe=None):
+        self._interval = max(0.0, float(interval_s))
+        self._probe = probe or foreground_fullscreen_info
+        self._next = 0.0
+        self._active = False
+        self._pid = 0
+        self._exe = ""
+
+    def poll(self, now: float | None = None) -> tuple[bool, str]:
+        if now is None:
+            now = time.monotonic()
+        if now < self._next:
+            return self._active, self._exe
+        self._next = now + self._interval
+        try:
+            active, pid, exe = self._probe()
+        except Exception:  # noqa: BLE001
+            active, pid, exe = False, 0, ""
+        self._active = bool(active)
+        self._pid = int(pid or 0)
+        self._exe = str(exe or "")
+        return self._active, self._exe
 
 
 def rect_covers(win, desk) -> bool:

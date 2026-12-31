@@ -31,7 +31,7 @@ from .transport import (
     _local_addresses,
     local_ips,
 )
-from .cursor import CursorHider
+from .cursor import CursorHider, FullscreenWatch
 from .uipi import UipiWatch
 from .protocol import (
     CONTROL_PORT,
@@ -309,6 +309,10 @@ class Agent:
         self._uipi = UipiWatch()
         self._uipi_logged_exe = ""
         self._uipi_exe_name = ""          # 最近被拦截时的前台进程名(GUI 显示用)
+        # ★ 0.5.34: 独占全屏游戏(Raw Input)只吃相对位移; 桌面仍用绝对坐标。
+        self._fullscreen_watch = FullscreenWatch()
+        self._fullscreen_game = False
+        self._fullscreen_exe = ""
 
     # -- 发现 ----------------------------------------------------------
 
@@ -1130,6 +1134,23 @@ class Agent:
             self._uipi_exe_name = ""
             print("[agent] 前台不再是提权窗口 -> 注入恢复", flush=True)
 
+    def _note_fullscreen(self) -> None:
+        """节流检测前台全屏程序, 切换鼠标注入方式并打一次日志。"""
+        watch = getattr(self, "_fullscreen_watch", None)
+        if watch is None:          # 裸 Agent 测试夹具没有完整 __init__
+            return
+        active, exe = watch.poll()
+        if active != self._fullscreen_game or (
+                active and exe != self._fullscreen_exe):
+            self._fullscreen_game = bool(active)
+            self._fullscreen_exe = exe
+            if active:
+                print(f"[agent] 前台全屏程序({exe or '?'}) -> "
+                      f"鼠标改用相对位移注入", flush=True)
+            else:
+                print("[agent] 前台不再是全屏程序 -> "
+                      "鼠标恢复绝对定位注入", flush=True)
+
     def _on_input_event(self, ev) -> None:
         """把主电脑转发来的输入事件注入本机。
 
@@ -1145,6 +1166,7 @@ class Agent:
         #   ThrottleStop 等)时, 普通权限进程的注入被系统**静默丢弃**
         #   -> 用户看到"鼠标失灵"。只计数/打日志, 不改变注入行为。见 uipi.py。
         self._note_uipi()
+        self._note_fullscreen()
         try:
             # ★ 交接定位: 主电脑在越界那一刻告知"把光标放到这里"。
             #   必须**绝对定位**, 否则副机光标从上次位置开始累积,
@@ -1323,7 +1345,10 @@ class Agent:
                         and self._diag_lines < self.DIAG_MAX_LINES
                         and self._diag_near()):
                     diag_before = get_cursor_pos()
-                inj.move_relative(ev.a, ev.b)
+                if getattr(self, "_fullscreen_game", False):
+                    inj.move_relative_raw(ev.a, ev.b)
+                else:
+                    inj.move_relative(ev.a, ev.b)
                 if diag_before is not None:
                     self._diag_log_inject(ev, diag_before)
                 self._soft_edge(ev.a, ev.b)

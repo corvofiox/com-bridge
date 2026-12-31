@@ -1397,6 +1397,28 @@ class InputInjector:
         return InputInjector.move_absolute(nx, ny)
 
     @staticmethod
+    def move_relative_raw(dx: int, dy: int) -> int:
+        """全屏游戏/原始输入应用: 发送纯相对位移(MOUSEEVENTF_MOVE)。
+
+        ★ 为什么单独一条路径(2027-01-01 用户实测):
+          桌面程序接受 move_relative 的绝对坐标注入, 但独占全屏游戏
+          (如 StudioNEOV2)走 Raw Input / DirectInput, 往往忽略带
+          MOUSEEVENTF_ABSOLUTE 的合成事件 —— 表现为"左右键有效、
+          鼠标移动完全无反应"。
+          这里发不带 ABSOLUTE 的相对事件, 只在前台是全屏程序时使用;
+          桌面仍走绝对定位以绕过 Windows 的加速曲线/速度档位放大。
+        """
+        i = INPUT(type=INPUT_MOUSE)
+        i.union.mi.dx = int(dx)
+        i.union.mi.dy = int(dy)
+        i.union.mi.dwFlags = MOUSEEVENTF_MOVE
+        i.union.mi.dwExtraInfo = InputInjector.TAG
+        n = InputInjector._send(i)
+        if n > 0:
+            InputInjector._last_move_ts = time.monotonic()
+        return n
+
+    @staticmethod
     def to_absolute(pos: int, origin: int, extent: int) -> int:
         """像素坐标 -> MOUSEEVENTF_ABSOLUTE 的 0..65535 定点值。
 

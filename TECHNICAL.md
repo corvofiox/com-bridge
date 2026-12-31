@@ -1080,3 +1080,23 @@ python -m com_bridge.cli selfcheck
       防超长数字 int() ValueError; `single_instance.activate_window` 前台核验与 TOPMOST 兜底;
       cli `gui` 补 `--autostart`/`--elevated-child` 等参数, `selfcheck` 依赖补 PIL 并捕 Exception。
     * 回归锁: tests/test_review_fixes_0_5_33.py。
+
+76. **0.5.34: 独占全屏游戏鼠标移动失效(2027-01-01 用户实测)**。
+    * 根因: 副机 `InputInjector.move_relative()` 为绕过 Windows 指针加速/速度档位,
+      委托给 `move_absolute()` 发 `MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_VIRTUALDESK`。
+      桌面/窗口程序正常, 但独占全屏游戏(实测 `StudioNEOV2` / HoneySelect2)走
+      Raw Input / DirectInput, 只接收相对位移; 合成绝对移动被忽略。左右键和
+      滚轮仍有效, 且副机是管理员权限、普通游戏是同权限/普通权限, 排除 UIPI。
+    * 修法: 新增 `InputInjector.move_relative_raw(dx, dy)` 发纯 `MOUSEEVENTF_MOVE`
+      (带 `TAG` 与 `_last_move_ts`); `cursor.py` 新增 `foreground_fullscreen_info()`
+      与 0.25s 节流的 `FullscreenWatch` —— 前台窗口覆盖所在显示器且为无标题栏
+      `WS_POPUP`(或 `SHQueryUserNotificationState == QUNS_RUNNING_D3D_FULL_SCREEN`)
+      且不是外壳类时判定为全屏程序; `agent._on_input_event` 按此分支: 全屏走
+      `move_relative_raw`, 桌面仍走原绝对路径; 日志打一次
+      `[agent] 前台全屏程序(<exe>) -> 鼠标改用相对位移注入` 便于真机验证。
+    * 边界: `EV_MOUSE_PLACE` 仍用绝对定位(全屏游戏忽略也无害); 游戏期间回程
+      边缘判定依赖 `GetCursorPos`, 不保证能在游戏内自动回传, 可用 Alt+Tab/逃生键;
+      真正离开游戏后 `FullscreenWatch` 自动恢复绝对路径。
+    * 回归锁: `tests/test_fullscreen_game_input.py`(6 项: 显示器覆盖判据、节流、
+      probe 异常、相对标志/TAG、agent 分支顺序/切换日志)。桌面全量
+      `1121 passed / 1 skipped / 1 env tray`; 真机独占全屏实测移动恢复。
